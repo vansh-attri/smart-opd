@@ -207,8 +207,27 @@ def qr_checkin(
 
     Safe to call twice: the second call returns 409 (already checked_in),
     not a crash or a duplicate token.
+
+    Concurrency: uses SELECT ... FOR UPDATE to lock the visit row before
+    reading status. Two simultaneous scans of the same QR will serialize
+    here — whichever acquires the lock first proceeds; the second blocks
+    until the first commits, then reads the updated status and gets 409.
+
+    This is separate from the advisory lock inside assign_token, which
+    serializes token assignment across DIFFERENT visits checking in for
+    the same doctor simultaneously. Both locks coexist:
+      - Row lock (here)      → prevents double-processing of one visit
+      - Advisory lock (assign_token) → prevents token collisions across visits
     """
-    visit = db.get(Visit, visit_id)
+    # Lock the visit row before reading status. This serializes concurrent
+    # check-in attempts on the same visit_id at the DB level.
+    # The lock is held until the transaction ends (commit or rollback).
+    visit = (
+        db.query(Visit)
+        .filter(Visit.id == visit_id)
+        .with_for_update()
+        .first()
+    )
 
     # Case a: visit not found
     if not visit:

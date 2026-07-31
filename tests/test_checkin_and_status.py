@@ -344,29 +344,19 @@ class TestQueueSummary:
 
 
 class TestDoubleScanConcurrency:
-    """The real double-scan case: two concurrent check-in attempts on the
-    SAME visit_id (patient double-taps the QR, or two devices scan at once).
+    """The real double-scan case: two threads hit POST /checkin/{visit_id}
+    for the SAME visit simultaneously (patient double-taps QR).
 
-    The advisory lock in assign_token serializes concurrent transactions for
-    the same doctor+date. When both transactions start simultaneously, one
-    acquires the lock and completes the check-in; the other waits, then reads
-    the already-committed checked_in status and raises ValueError — which the
-    HTTP endpoint maps to 409.
+    Exactly one must get 200, the other must get 409.
+    Two 200s means the race is not fixed.
 
-    We test this at the service layer (same pattern as Step 1's advisory-lock
-    test) because TestClient is synchronous WSGI — two "concurrent" HTTP
-    requests in different threads actually execute sequentially, meaning the
-    first always commits before the second even starts, so they never truly
-    race. The DB-level serialization is what matters; the HTTP-level 409
-    mapping is already covered by test_double_scan_returns_409 above.
+    Uses independent DB sessions and isolated FastAPI app instances per
+    thread so dependency_overrides don't race with each other.
     """
 
-    def test_concurrent_double_scan_one_succeeds_one_raises(self, engine):
-        """Two threads call assign_token on the same visit_id simultaneously.
-
-        Exactly one must succeed (get a token), the other must raise ValueError
-        (already checked_in). No crash, no duplicate token, no DB constraint
-        violation.
+    def test_concurrent_double_scan_one_succeeds_one_409(self, engine):
+        """Two simultaneous HTTP check-in requests on the same visit_id:
+        exactly one gets 200 and one gets 409.
         """
         # ── Setup ──
         setup_session = Session(bind=engine)
@@ -398,52 +388,51 @@ class TestDoubleScanConcurrency:
         finally:
             setup_session.close()
 
-        results: dict[str, int | Exception] = {}
+        results: dict[str, int] = {}
+        errors: list[Exception] = []
         barrier = threading.Barrier(2, timeout=10)
 
-        def checkin_worker(name: str):
+        def scan_worker(name: str):
+            """Each thread gets its own session and isolated FastAPI app
+            so dependency_overrides mutations don't race.
+            """
+            from fastapi import FastAPI
             from sqlalchemy.orm import Session as SASession
-            from app.services.queue_service import QueueService
+
+            from app.api.deps import get_db, get_redis
+            from app.api.v1.router import router as v1_router
 
             session = SASession(bind=engine)
             fake_redis = fakeredis.FakeRedis(decode_responses=True)
-            svc = QueueService(db=session, redis_client=fake_redis)
+
+            isolated_app = FastAPI()
+            isolated_app.include_router(v1_router)
+            isolated_app.dependency_overrides[get_db] = lambda: (yield session)
+            isolated_app.dependency_overrides[get_redis] = lambda: fake_redis
 
             try:
-                barrier.wait()  # both threads start simultaneously
-                updated_visit = svc.assign_token(visit_id)
-                results[name] = updated_visit.token_number
-            except Exception as exc:
-                results[name] = exc
+                test_client = TestClient(isolated_app, raise_server_exceptions=False)
+                barrier.wait()  # both threads fire simultaneously
+                resp = test_client.post(f"/api/v1/checkin/{visit_id}")
+                results[name] = resp.status_code
+            except Exception as e:
+                errors.append(e)
             finally:
                 session.close()
 
-        t1 = threading.Thread(target=checkin_worker, args=("A",))
-        t2 = threading.Thread(target=checkin_worker, args=("B",))
+        t1 = threading.Thread(target=scan_worker, args=("A",))
+        t2 = threading.Thread(target=scan_worker, args=("B",))
         t1.start()
         t2.start()
-        t1.join(timeout=15)
-        t2.join(timeout=15)
+        t1.join(timeout=20)
+        t2.join(timeout=20)
 
+        assert not errors, f"Worker threads raised exceptions: {errors}"
         assert "A" in results and "B" in results, f"Missing results: {results}"
 
-        successes = [v for v in results.values() if isinstance(v, int)]
-        failures = [v for v in results.values() if isinstance(v, Exception)]
-
-        assert len(successes) == 1, (
-            f"Expected exactly one success, got: {results}"
-        )
-        assert len(failures) == 1, (
-            f"Expected exactly one failure, got: {results}"
-        )
-        # The successful one should have token=1
-        assert successes[0] == 1, f"Expected token 1, got {successes[0]}"
-        # The failure must be a ValueError (not a crash or DB error)
-        assert isinstance(failures[0], ValueError), (
-            f"Expected ValueError, got {type(failures[0])}: {failures[0]}"
-        )
-        assert "checked_in" in str(failures[0]).lower(), (
-            f"ValueError message should mention checked_in: {failures[0]}"
+        statuses = sorted(results.values())
+        assert statuses == [200, 409], (
+            f"Expected exactly one 200 and one 409, got: {results}"
         )
 
         # ── Cleanup ──
