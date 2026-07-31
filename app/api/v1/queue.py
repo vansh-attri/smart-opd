@@ -4,21 +4,36 @@ Queue operation API endpoints.
 These endpoints wrap the QueueService methods and handle HTTP-specific
 concerns: status codes, error mapping (ValueError → 404/409), and
 response serialization. All business logic lives in queue_service.py.
+
+Endpoints added in Step 2b:
+  POST /api/v1/checkin/{visit_id}      — QR scan check-in (patient-facing)
+  GET  /api/v1/visits/{visit_id}/status — patient polling screen
+  GET  /api/v1/queue/{doctor_id}/summary — lightweight waiting-room display
 """
 
 import uuid
+from datetime import timedelta
 
 import redis
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_redis
+from app.core.config import get_ist_now, get_ist_today, settings
 from app.models.doctor import Doctor
-from app.schemas.queue import LiveQueueResponse, QueueEntry
+from app.models.visit import Visit, VisitSource, VisitStatus
+from app.schemas.queue import (
+    CheckinResponse,
+    LiveQueueResponse,
+    QueueEntry,
+    QueueSummaryResponse,
+    VisitStatusResponse,
+)
 from app.schemas.visit import SetPriorityRequest, VisitResponse
 from app.services.queue_service import QueueService
 
-router = APIRouter(prefix="/queue", tags=["queue"])
+router = APIRouter(tags=["queue"])
 
 
 def _get_queue_service(
@@ -44,12 +59,15 @@ def _handle_value_error(e: ValueError) -> HTTPException:
     )
 
 
-@router.post("/check-in/{visit_id}", response_model=VisitResponse)
+# ── Staff / reception queue operations (Step 1) ──────────────────
+
+
+@router.post("/queue/check-in/{visit_id}", response_model=VisitResponse)
 def check_in(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
 ):
-    """Check in a patient: assign token and enter the queue.
+    """Check in a patient (staff/reception endpoint): assign token and enter queue.
 
     The visit must be in 'registered' status.
     Returns 404 if visit doesn't exist, 409 if already checked in.
@@ -61,7 +79,7 @@ def check_in(
     return visit
 
 
-@router.post("/call-next/{visit_id}", response_model=VisitResponse)
+@router.post("/queue/call-next/{visit_id}", response_model=VisitResponse)
 def call_next(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
@@ -78,7 +96,7 @@ def call_next(
     return visit
 
 
-@router.post("/complete/{visit_id}", response_model=VisitResponse)
+@router.post("/queue/complete/{visit_id}", response_model=VisitResponse)
 def complete(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
@@ -96,7 +114,7 @@ def complete(
     return visit
 
 
-@router.post("/no-show/{visit_id}", response_model=VisitResponse)
+@router.post("/queue/no-show/{visit_id}", response_model=VisitResponse)
 def no_show(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
@@ -114,7 +132,7 @@ def no_show(
     return visit
 
 
-@router.patch("/priority/{visit_id}", response_model=VisitResponse)
+@router.patch("/queue/priority/{visit_id}", response_model=VisitResponse)
 def set_priority(
     visit_id: uuid.UUID,
     payload: SetPriorityRequest,
@@ -132,13 +150,13 @@ def set_priority(
     return visit
 
 
-@router.get("/{doctor_id}", response_model=LiveQueueResponse)
+@router.get("/queue/{doctor_id}", response_model=LiveQueueResponse)
 def get_live_queue(
     doctor_id: uuid.UUID,
     db: Session = Depends(get_db),
     redis_client: redis.Redis = Depends(get_redis),
 ):
-    """Get the live queue for a doctor.
+    """Get the live queue for a doctor (staff/reception full view).
 
     Reads from Redis (fast path), falls back to DB on cache miss.
     Returns 404 if doctor doesn't exist.
@@ -153,11 +171,225 @@ def get_live_queue(
     service = QueueService(db=db, redis_client=redis_client)
     queue_data = service.get_live_queue(doctor_id)
 
-    from app.core.config import get_ist_today
-
     return LiveQueueResponse(
         doctor_id=doctor_id,
         date=get_ist_today().isoformat(),
         queue=[QueueEntry(**entry) for entry in queue_data],
         total_waiting=len(queue_data),
+    )
+
+
+# ── Patient-facing check-in via QR scan (Step 2b) ────────────────
+
+
+@router.post(
+    "/checkin/{visit_id}",
+    response_model=CheckinResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Check in by scanning QR code (patient-facing)",
+)
+def qr_checkin(
+    visit_id: uuid.UUID,
+    service: QueueService = Depends(_get_queue_service),
+    db: Session = Depends(get_db),
+):
+    """Fire when a patient scans their QR code.
+
+    The QR encodes {FRONTEND_BASE_URL}/checkin/{visit_id}; the frontend
+    calls this endpoint after the patient lands on that URL.
+
+    Handled cases (none fall through to a generic 500):
+      - Visit doesn't exist                          → 404
+      - Status is not 'registered' (already used)   → 409 with current status
+      - Booked visit scanned too early               → 409 with earliest time
+      - Otherwise                                    → assigns token, returns
+                                                       confirmation data
+
+    Safe to call twice: the second call returns 409 (already checked_in),
+    not a crash or a duplicate token.
+    """
+    visit = db.get(Visit, visit_id)
+
+    # Case a: visit not found
+    if not visit:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visit {visit_id} not found",
+        )
+
+    # Case b: already used / no longer valid
+    if visit.status != VisitStatus.registered:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Visit is in '{visit.status.value}' status and cannot be "
+                f"checked in. QR code may have already been scanned."
+            ),
+        )
+
+    # Case c: booked visit scanned too far in advance
+    if visit.source == VisitSource.booked and visit.booked_slot_time is not None:
+        now = get_ist_now()
+        earliest_checkin = visit.booked_slot_time - timedelta(
+            hours=settings.CHECKIN_EARLY_WINDOW_HOURS
+        )
+        if now < earliest_checkin:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Too early to check in. Your appointment slot is at "
+                    f"{visit.booked_slot_time.isoformat()}. "
+                    f"Check-in opens at {earliest_checkin.isoformat()} "
+                    f"({settings.CHECKIN_EARLY_WINDOW_HOURS} hours before your slot)."
+                ),
+            )
+
+    # Case d: all clear — delegate to the queue service (advisory-lock protected)
+    try:
+        visit = service.mark_checked_in(visit_id)
+    except ValueError as e:
+        raise _handle_value_error(e)
+
+    # Count patients ahead (checked_in with a lower queue_position today)
+    today = get_ist_today()
+    patients_ahead = (
+        db.query(func.count(Visit.id))
+        .filter(Visit.doctor_id == visit.doctor_id)
+        .filter(Visit.visit_date == today)
+        .filter(Visit.status == VisitStatus.checked_in)
+        .filter(Visit.queue_position < visit.queue_position)
+        .scalar()
+    ) or 0
+
+    doctor = db.get(Doctor, visit.doctor_id)
+
+    return CheckinResponse(
+        visit_id=visit.id,
+        token_number=visit.token_number,
+        queue_position=visit.queue_position,
+        patients_ahead=patients_ahead,
+        doctor_name=doctor.name if doctor else "Unknown",
+    )
+
+
+# ── Patient-facing polling endpoint (Step 2b) ─────────────────────
+
+
+@router.get(
+    "/visits/{visit_id}/status",
+    response_model=VisitStatusResponse,
+    summary="Get visit status (patient polling screen)",
+)
+def get_visit_status(
+    visit_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    redis_client: redis.Redis = Depends(get_redis),
+):
+    """Patient-facing status endpoint for the waiting-room phone screen.
+
+    Polled every 15-30 seconds after check-in. Reads the queue from
+    Redis first (via get_live_queue) and falls back to Postgres on
+    cache miss — consistent with the existing caching layer.
+
+    `your_turn` is True only when this visit's status is in_consultation,
+    letting the frontend show "please proceed to the room" distinctly.
+    """
+    visit = db.get(Visit, visit_id)
+    if not visit:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visit {visit_id} not found",
+        )
+
+    doctor = db.get(Doctor, visit.doctor_id)
+    doctor_name = doctor.name if doctor else "Unknown"
+    doctor_status = doctor.status if doctor else None
+
+    # patients_ahead: only meaningful once checked in
+    patients_ahead: int | None = None
+    if visit.status == VisitStatus.checked_in and visit.queue_position is not None:
+        # Use the Redis-backed live queue to count ahead — consistent with
+        # how get_live_queue already works.
+        service = QueueService(db=db, redis_client=redis_client)
+        queue_data = service.get_live_queue(visit.doctor_id)
+        visit_pos = visit.queue_position
+        patients_ahead = sum(
+            1 for entry in queue_data if entry["queue_position"] < visit_pos
+        )
+
+    return VisitStatusResponse(
+        visit_id=visit.id,
+        status=visit.status,
+        token_number=visit.token_number,
+        queue_position=visit.queue_position,
+        patients_ahead=patients_ahead,
+        doctor_name=doctor_name,
+        doctor_status=doctor_status,
+        your_turn=(visit.status == VisitStatus.in_consultation),
+    )
+
+
+# ── Lightweight queue summary for displays (Step 2b) ──────────────
+
+
+@router.get(
+    "/queue/{doctor_id}/summary",
+    response_model=QueueSummaryResponse,
+    summary="Lightweight queue summary for waiting-room display",
+)
+def get_queue_summary(
+    doctor_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    redis_client: redis.Redis = Depends(get_redis),
+):
+    """Lightweight summary for a waiting-room display or reception overview.
+
+    Returns only: total waiting, current in-consultation token, last
+    completed token. Designed to be polled frequently at low cost.
+
+    Reads waiting count from Redis (via get_live_queue) and only hits
+    Postgres for the two scalar queries (in-consultation and last-completed)
+    that the Redis cache doesn't track.
+    """
+    doctor = db.get(Doctor, doctor_id)
+    if not doctor:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Doctor {doctor_id} not found",
+        )
+
+    today = get_ist_today()
+
+    # Waiting count: read from Redis-backed cache
+    service = QueueService(db=db, redis_client=redis_client)
+    queue_data = service.get_live_queue(doctor_id)
+    total_waiting = len(queue_data)
+
+    # Currently in consultation — scalar query, can't be cached in the
+    # queue Redis key (which only tracks checked_in visits)
+    in_consultation_token: int | None = (
+        db.query(Visit.token_number)
+        .filter(Visit.doctor_id == doctor_id)
+        .filter(Visit.visit_date == today)
+        .filter(Visit.status == VisitStatus.in_consultation)
+        .scalar()
+    )
+
+    # Last completed — most recently ended visit by consultation_end_time
+    last_completed_token: int | None = (
+        db.query(Visit.token_number)
+        .filter(Visit.doctor_id == doctor_id)
+        .filter(Visit.visit_date == today)
+        .filter(Visit.status == VisitStatus.completed)
+        .order_by(Visit.consultation_end_time.desc())
+        .limit(1)
+        .scalar()
+    )
+
+    return QueueSummaryResponse(
+        doctor_id=doctor_id,
+        date=today.isoformat(),
+        total_waiting=total_waiting,
+        in_consultation_token=in_consultation_token,
+        last_completed_token=last_completed_token,
     )

@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     BOOKED_SLOT_EARLY_WINDOW_MINUTES: int = 15
     BOOKED_SLOT_LATE_WINDOW_MINUTES: int = 20
 
+    # Check-in: how many hours before a booked slot a patient is allowed
+    # to scan their QR and check in. Scanning earlier than this returns 409.
+    CHECKIN_EARLY_WINDOW_HOURS: int = 2
+
     # Frontend — used to build the check-in URL encoded in QR codes
     FRONTEND_BASE_URL: str = "http://localhost:3000"
 

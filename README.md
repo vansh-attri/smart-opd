@@ -74,9 +74,86 @@ Run only registration tests:
 pytest tests/test_registration.py -v
 ```
 
+Run only Step 2b tests:
+
+```bash
+pytest tests/test_checkin_and_status.py -v
+```
+
 ## API Endpoints
 
 All endpoints under `/api/v1/`.
+
+### Check-in and Live Queue (Step 2b)
+
+#### QR Check-in (patient-facing)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/v1/checkin/{visit_id}` | Scan QR → check in, get token |
+
+Fires when a patient scans their QR code. Handles all error cases explicitly:
+
+- Visit not found → 404
+- Already checked in / completed / no-show / cancelled → 409 with current status
+- Booked visit scanned more than `CHECKIN_EARLY_WINDOW_HOURS` before slot → 409
+- Otherwise → assigns token, enters queue, returns confirmation
+
+**Response:**
+```json
+{
+  "visit_id": "<uuid>",
+  "token_number": 3,
+  "queue_position": 3,
+  "patients_ahead": 2,
+  "doctor_name": "Dr. Sharma"
+}
+```
+
+Safe to call twice — second call returns 409, no duplicate token.
+
+#### Patient waiting-room status (patient-facing, poll every 15–30s)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/v1/visits/{visit_id}/status` | Visit status for phone screen |
+
+Reads queue state from Redis (falls back to Postgres on cache miss).
+
+**Response:**
+```json
+{
+  "visit_id": "<uuid>",
+  "status": "checked_in",
+  "token_number": 3,
+  "queue_position": 3,
+  "patients_ahead": 2,
+  "doctor_name": "Dr. Sharma",
+  "doctor_status": "available",
+  "your_turn": false
+}
+```
+
+`your_turn` is `true` only when `status == "in_consultation"` for this visit — lets the frontend show "please proceed to the room" distinctly.
+
+#### Queue summary (waiting-room display / reception overview)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/v1/queue/{doctor_id}/summary` | Lightweight summary, safe to poll frequently |
+
+**Response:**
+```json
+{
+  "doctor_id": "<uuid>",
+  "date": "2026-07-31",
+  "total_waiting": 4,
+  "in_consultation_token": 2,
+  "last_completed_token": 1
+}
+```
+
+Intentionally small — returns counts only, not every patient's details. `total_waiting` reads from Redis; the two token fields are direct scalar Postgres queries.
 
 ### Registration (Step 2a)
 
@@ -190,4 +267,5 @@ Via `.env`:
 | `BOOKED_SLOT_EARLY_WINDOW_MINUTES` | `15` | How early a booked patient's window starts |
 | `BOOKED_SLOT_LATE_WINDOW_MINUTES` | `20` | How late a booked patient can arrive |
 | `FRONTEND_BASE_URL` | `http://localhost:3000` | Base URL embedded in QR check-in links |
+| `CHECKIN_EARLY_WINDOW_HOURS` | `2` | How many hours before slot a booked patient may check in |
 | `DEBUG` | `true` | Enable debug mode |
