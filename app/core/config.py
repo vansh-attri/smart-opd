@@ -1,0 +1,65 @@
+"""
+Application configuration loaded from environment variables.
+
+Uses Pydantic Settings to read from .env file. All time-related operations
+use IST (Asia/Kolkata) explicitly to prevent silent timezone issues on
+cloud VMs that default to UTC.
+"""
+
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+from pydantic_settings import BaseSettings
+
+
+# Hardcoded timezone constant — NOT configurable via env.
+# If you ever deploy on AWS/GCP (which default to UTC), server local time
+# would silently become UTC and daily token reset would happen at 5:30am IST.
+TIMEZONE = "Asia/Kolkata"
+IST = ZoneInfo(TIMEZONE)
+
+
+def get_ist_now() -> datetime:
+    """Return the current datetime in IST (Asia/Kolkata)."""
+    return datetime.now(IST)
+
+
+def get_ist_today() -> date:
+    """Return today's date in IST (Asia/Kolkata).
+
+    Used for daily token boundaries and Redis key date components.
+    """
+    return datetime.now(IST).date()
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from .env file."""
+
+    APP_NAME: str = "Smart OPD Patient Journey System"
+    DEBUG: bool = False
+
+    # Database
+    DATABASE_URL: str = "postgresql://opd_user:opd_pass@localhost:5432/opd_db"
+    TEST_DATABASE_URL: str = "postgresql://opd_user:opd_pass@localhost:5432/opd_test"
+
+    # Redis
+    REDIS_URL: str = "redis://localhost:6379/0"
+
+    # Queue configuration
+
+    # How many minutes a walk-in must have been waiting before a booked
+    # patient arriving within their slot window cannot jump ahead of them.
+    WALK_IN_WAIT_THRESHOLD_MINUTES: int = 20
+
+    # A booked patient is considered "within their slot window" if current
+    # time is between (booked_slot_time - early) and (booked_slot_time + late).
+    BOOKED_SLOT_EARLY_WINDOW_MINUTES: int = 15
+    BOOKED_SLOT_LATE_WINDOW_MINUTES: int = 20
+
+    # Frontend — used to build the check-in URL encoded in QR codes
+    FRONTEND_BASE_URL: str = "http://localhost:3000"
+
+    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+
+
+settings = Settings()
