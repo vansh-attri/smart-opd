@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Pytest
+.pytest_cache/
+*.pyc
+
+# Environment
+.env
+
+# Temporary files
+*.png
+*.jpg
+*.jpeg
+
+# IDE
+.vscode/
+.idea/
