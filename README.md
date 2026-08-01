@@ -80,6 +80,12 @@ Run only Step 2b tests:
 pytest tests/test_checkin_and_status.py -v
 ```
 
+Run only Step 3 prediction tests:
+
+```bash
+pytest tests/test_prediction.py -v
+```
+
 ## API Endpoints
 
 All endpoints under `/api/v1/`.
@@ -246,6 +252,35 @@ regenerated at any time from the `visit_id` alone.
 | PATCH | `/api/v1/queue/priority/{visit_id}` | Set/clear priority |
 | GET | `/api/v1/queue/{doctor_id}` | Get live queue |
 
+## Wait-Time Estimation (Step 3)
+
+The `wait_estimate` field in `GET /api/v1/visits/{visit_id}/status` is populated for `checked_in` visits. It is `null` for all other statuses.
+
+**This is a heuristic, not a machine-learning model.** No scikit-learn, no training pipeline, no model files. The estimate is pure arithmetic on data already in Postgres.
+
+### How it works
+
+1. Fetch the most recent `PREDICTION_HISTORY_WINDOW` (default 30) completed consultations for this doctor from `consultation_history`.
+2. **Cold start** (fewer than `COLD_START_THRESHOLD` = 5 rows): use a wide fixed range — `0.7×` to `1.5×` of `avg_consultation_minutes` per patient ahead. Confidence = `"low"`.
+3. **Enough data**: compute mean and standard deviation of those durations. Range = `[mean − std_dev, mean + std_dev]` per patient, clamped so lower ≥ 50% of mean. Confidence = `"medium"` (5–14 rows) or `"high"` (≥ 15 rows).
+4. **Time-of-day refinement**: if ≥ 10 history rows exist for the current hour, use the hour-specific mean instead of the overall mean.
+5. **In-progress adjustment**: if a consultation is currently active, subtract the elapsed time from that slot's contribution (floored at `IN_PROGRESS_FLOOR_MINUTES` = 2 min so it never goes negative).
+6. Multiply by `patients_ahead` to get the total range.
+7. If `doctor.status` is `on_break` or `off_duty`, `doctor_inactive_warning` is set — the estimate is produced normally but may be understated since break duration is unknown.
+
+**`estimated_ready_time`** is `now + upper_bound_minutes` in IST — a conservative "no later than" time.
+
+```json
+"wait_estimate": {
+  "patients_ahead": 2,
+  "lower_bound_minutes": 22.5,
+  "upper_bound_minutes": 37.5,
+  "confidence": "high",
+  "estimated_ready_time": "2026-07-31T11:45:00+05:30",
+  "doctor_inactive_warning": null
+}
+```
+
 ## Queue Ordering Logic
 
 Patients are ordered in three tiers:
@@ -268,4 +303,8 @@ Via `.env`:
 | `BOOKED_SLOT_LATE_WINDOW_MINUTES` | `20` | How late a booked patient can arrive |
 | `FRONTEND_BASE_URL` | `http://localhost:3000` | Base URL embedded in QR check-in links |
 | `CHECKIN_EARLY_WINDOW_HOURS` | `2` | How many hours before slot a booked patient may check in |
+| `PREDICTION_HISTORY_WINDOW` | `30` | Recent consultation rows sampled for wait-time mean/std-dev |
+| `COLD_START_THRESHOLD` | `5` | Min rows before std-dev estimate is used; below this = wide fallback range |
+| `MEDIUM_CONFIDENCE_THRESHOLD` | `15` | Min rows for confidence="high"; between 5 and 15 = "medium" |
+| `IN_PROGRESS_FLOOR_MINUTES` | `2.0` | Minimum remaining contribution of an in-progress consultation |
 | `DEBUG` | `true` | Enable debug mode |

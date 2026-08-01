@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -51,12 +52,47 @@ class CheckinResponse(BaseModel):
     doctor_name: str
 
 
+class WaitEstimateSchema(BaseModel):
+    """Serializable form of a WaitEstimate from prediction_service.
+
+    Embedded in VisitStatusResponse for checked-in patients only.
+    Null in the parent response for all other statuses.
+
+    Confidence levels:
+      "low"    — fewer than COLD_START_THRESHOLD completed consultations;
+                 wide fallback range used instead of statistics.
+      "medium" — between COLD_START_THRESHOLD and MEDIUM_CONFIDENCE_THRESHOLD rows.
+      "high"   — >= MEDIUM_CONFIDENCE_THRESHOLD rows; mean+std_dev used.
+
+    doctor_inactive_warning:
+      Present (non-null) when doctor.status is on_break or off_duty.
+      The estimate is computed normally but may be understated — the doctor
+      is not currently seeing patients and the break duration is unknown.
+    """
+
+    patients_ahead: int
+    lower_bound_minutes: float
+    upper_bound_minutes: float
+    confidence: Literal["low", "medium", "high"]
+    estimated_ready_time: str = Field(
+        ..., description="ISO-8601 datetime in IST: now + upper_bound_minutes"
+    )
+    doctor_inactive_warning: str | None = Field(
+        None,
+        description="Non-null when doctor is on_break or off_duty",
+    )
+
+
 class VisitStatusResponse(BaseModel):
     """Patient-facing status response for the waiting-room phone screen.
 
     Polled by the patient's browser every 15-30 seconds after check-in.
     `your_turn` is True only when THIS visit is in_consultation, which
     lets the frontend show "please proceed to the room" distinctly.
+
+    wait_estimate is populated only when status=checked_in. It is None
+    for registered, in_consultation, completed, no_show, and cancelled.
+    For in_consultation, use your_turn=True instead.
     """
 
     visit_id: uuid.UUID
@@ -72,6 +108,10 @@ class VisitStatusResponse(BaseModel):
     your_turn: bool = Field(
         False,
         description="True when this visit is currently in_consultation",
+    )
+    wait_estimate: WaitEstimateSchema | None = Field(
+        None,
+        description="Wait time estimate. Only present when status=checked_in.",
     )
 
 

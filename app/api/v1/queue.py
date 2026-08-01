@@ -6,9 +6,13 @@ concerns: status codes, error mapping (ValueError → 404/409), and
 response serialization. All business logic lives in queue_service.py.
 
 Endpoints added in Step 2b:
-  POST /api/v1/checkin/{visit_id}      — QR scan check-in (patient-facing)
+  POST /api/v1/checkin/{visit_id}       — QR scan check-in (patient-facing)
   GET  /api/v1/visits/{visit_id}/status — patient polling screen
   GET  /api/v1/queue/{doctor_id}/summary — lightweight waiting-room display
+
+Step 3 additions:
+  - GET /visits/{id}/status now includes wait_estimate when status=checked_in
+  - GET /queue/{doctor_id}/summary now includes avg_wait_minutes_next (optional)
 """
 
 import uuid
@@ -21,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_redis
 from app.core.config import get_ist_now, get_ist_today, settings
-from app.models.doctor import Doctor
+from app.models.doctor import Doctor, DoctorStatus
 from app.models.visit import Visit, VisitSource, VisitStatus
 from app.schemas.queue import (
     CheckinResponse,
@@ -29,8 +33,10 @@ from app.schemas.queue import (
     QueueEntry,
     QueueSummaryResponse,
     VisitStatusResponse,
+    WaitEstimateSchema,
 )
 from app.schemas.visit import SetPriorityRequest, VisitResponse
+from app.services.prediction_service import estimate_wait_time
 from app.services.queue_service import QueueService
 
 router = APIRouter(tags=["queue"])
@@ -312,6 +318,12 @@ def get_visit_status(
 
     `your_turn` is True only when this visit's status is in_consultation,
     letting the frontend show "please proceed to the room" distinctly.
+
+    `wait_estimate` is populated only when status=checked_in:
+      - registered:       not yet in queue → null
+      - checked_in:       waiting → populated with bounds + confidence
+      - in_consultation:  your_turn=True covers this; no estimate needed → null
+      - completed/no_show/cancelled: terminal state → null
     """
     visit = db.get(Visit, visit_id)
     if not visit:
@@ -327,13 +339,30 @@ def get_visit_status(
     # patients_ahead: only meaningful once checked in
     patients_ahead: int | None = None
     if visit.status == VisitStatus.checked_in and visit.queue_position is not None:
-        # Use the Redis-backed live queue to count ahead — consistent with
-        # how get_live_queue already works.
         service = QueueService(db=db, redis_client=redis_client)
         queue_data = service.get_live_queue(visit.doctor_id)
         visit_pos = visit.queue_position
         patients_ahead = sum(
             1 for entry in queue_data if entry["queue_position"] < visit_pos
+        )
+
+    # wait_estimate: only for checked_in visits with a valid doctor
+    wait_estimate: WaitEstimateSchema | None = None
+    if visit.status == VisitStatus.checked_in and doctor is not None:
+        est = estimate_wait_time(visit=visit, doctor=doctor, db=db)
+        inactive_warning: str | None = None
+        if est.doctor_inactive:
+            inactive_warning = (
+                f"Doctor is currently {doctor.status.value.replace('_', ' ')}. "
+                f"Actual wait time may be longer than estimated."
+            )
+        wait_estimate = WaitEstimateSchema(
+            patients_ahead=est.patients_ahead,
+            lower_bound_minutes=est.lower_bound_minutes,
+            upper_bound_minutes=est.upper_bound_minutes,
+            confidence=est.confidence,
+            estimated_ready_time=est.estimated_ready_time,
+            doctor_inactive_warning=inactive_warning,
         )
 
     return VisitStatusResponse(
@@ -345,6 +374,7 @@ def get_visit_status(
         doctor_name=doctor_name,
         doctor_status=doctor_status,
         your_turn=(visit.status == VisitStatus.in_consultation),
+        wait_estimate=wait_estimate,
     )
 
 

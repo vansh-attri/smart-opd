@@ -60,6 +60,25 @@ class Settings(BaseSettings):
     # to scan their QR and check in. Scanning earlier than this returns 409.
     CHECKIN_EARLY_WINDOW_HOURS: int = 2
 
+    # Wait-time prediction (heuristic, not ML)
+
+    # Number of most-recent consultation history rows to sample for
+    # mean/std-dev calculation.
+    PREDICTION_HISTORY_WINDOW: int = 30
+
+    # Doctors with fewer than this many completed consultations fall back
+    # to the wider cold-start range (lower confidence).
+    COLD_START_THRESHOLD: int = 5
+
+    # Doctors with at least this many completed consultations get
+    # confidence="high"; between COLD_START_THRESHOLD and this → "medium".
+    MEDIUM_CONFIDENCE_THRESHOLD: int = 15
+
+    # Minimum remaining contribution (minutes) for a consultation already
+    # in progress. Prevents the in-progress slot from contributing 0 or a
+    # negative amount to the estimate when it has run long.
+    IN_PROGRESS_FLOOR_MINUTES: float = 2.0
+
     # Frontend — used to build the check-in URL encoded in QR codes
     FRONTEND_BASE_URL: str = "http://localhost:3000"
 
