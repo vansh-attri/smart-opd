@@ -1,0 +1,12 @@
+# Next.js
+.next/
+out/
+
+# Dependencies
+node_modules/
+
+# Env (local overrides only — .env.local.example is committed)
+.env.local
+
+# Build artifacts
+*.tsbuildinfo
