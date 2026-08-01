@@ -17,6 +17,12 @@ class DoctorCreate(BaseModel):
     status: DoctorStatus = DoctorStatus.available
 
 
+class DoctorStatusUpdate(BaseModel):
+    """Request schema for updating a doctor's status."""
+
+    status: DoctorStatus
+
+
 class DoctorResponse(BaseModel):
     """Response schema for a doctor."""
 

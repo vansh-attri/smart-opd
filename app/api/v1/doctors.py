@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.models.doctor import Doctor
-from app.schemas.doctor import DoctorCreate, DoctorResponse
+from app.schemas.doctor import DoctorCreate, DoctorResponse, DoctorStatusUpdate
 
 router = APIRouter(prefix="/doctors", tags=["doctors"])
 
@@ -51,4 +51,27 @@ def get_doctor(doctor_id: uuid.UUID, db: Session = Depends(get_db)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Doctor {doctor_id} not found",
         )
+    return doctor
+
+
+@router.patch("/{doctor_id}/status", response_model=DoctorResponse)
+def update_doctor_status(
+    doctor_id: uuid.UUID,
+    payload: DoctorStatusUpdate,
+    db: Session = Depends(get_db),
+):
+    """Update a doctor's availability status.
+
+    Valid values: available, in_consultation, on_break, off_duty.
+    Returns 404 if the doctor doesn't exist.
+    """
+    doctor = db.get(Doctor, doctor_id)
+    if not doctor:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Doctor {doctor_id} not found",
+        )
+    doctor.status = payload.status
+    db.commit()
+    db.refresh(doctor)
     return doctor
