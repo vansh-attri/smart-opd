@@ -6,6 +6,7 @@ added here later without touching route handlers.
 """
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import router as v1_router
 from app.core.config import settings
@@ -18,6 +19,17 @@ def create_app() -> FastAPI:
         debug=settings.DEBUG,
         docs_url="/docs",
         redoc_url="/redoc",
+    )
+
+    # CORS — allow the frontend origin to call the API from a browser.
+    # FRONTEND_BASE_URL defaults to http://localhost:3000 in dev.
+    # In production, replace with the actual deployed frontend origin.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[settings.FRONTEND_BASE_URL],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
+        allow_headers=["Content-Type"],
     )
 
     # Mount API routers
