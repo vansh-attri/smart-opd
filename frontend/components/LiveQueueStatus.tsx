@@ -134,17 +134,22 @@ export default function LiveQueueStatus({ visitId, initial }: Props) {
   // ── Waiting view ────────────────────────────────────────────────
   const est = status.wait_estimate;
 
-  const waitRangeText =
-    est != null
-      ? `${Math.round(est.lower_bound_minutes)}–${Math.round(
-          est.upper_bound_minutes
-        )} min`
-      : null;
+  // Don't render "0–0 min" when the patient is next up and both bounds are 0.
+  // An estimate of zero is technically correct (no one ahead) but confusing to display.
+  const hasUsefulEstimate =
+    est != null &&
+    (est.lower_bound_minutes > 0 || est.upper_bound_minutes > 0);
+
+  const waitRangeText = hasUsefulEstimate
+    ? `${Math.round(est.lower_bound_minutes)}–${Math.round(
+        est.upper_bound_minutes
+      )} min`
+    : null;
 
   const confidenceCaveat =
-    est?.confidence === "low"
+    hasUsefulEstimate && est?.confidence === "low"
       ? "Estimate may vary — limited history for this doctor."
-      : est?.confidence === "medium"
+      : hasUsefulEstimate && est?.confidence === "medium"
       ? "Estimate may vary."
       : null;
 
