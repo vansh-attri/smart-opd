@@ -20,15 +20,23 @@ interface Props {
  *   MAX_CONSECUTIVE_POLL_FAILURES consecutive failures.
  * - Stops polling when your_turn becomes true or status becomes "completed".
  * - A subtle pulsing dot indicates a refresh just happened.
+ *
+ * Polling design note:
+ * We use a single `terminated` ref (set-once, never reset) to signal that polling
+ * should stop. We do NOT set it in the effect cleanup — that would race with
+ * re-renders caused by non-terminal state updates (patients_ahead changing, etc.),
+ * which tear down and re-setup the interval. The only place `terminated` is set
+ * to true is inside `poll()` when a terminal response arrives.
  */
 export default function LiveQueueStatus({ visitId, initial }: Props) {
   const [status, setStatus] = useState<VisitStatusResponse>(initial);
   const [pollError, setPollError] = useState<string | null>(null);
   const [justRefreshed, setJustRefreshed] = useState(false);
   const consecutiveFailures = useRef(0);
-  const polling = useRef(true);
+  // Set to true once — never reset. Only poll() writes to this.
+  const terminated = useRef(false);
 
-  // Terminal states — no need to keep polling
+  // Terminal states — drives whether the interval is even created.
   const isTerminal =
     status.your_turn ||
     status.status === "completed" ||
@@ -36,7 +44,8 @@ export default function LiveQueueStatus({ visitId, initial }: Props) {
     status.status === "cancelled";
 
   const poll = useCallback(async () => {
-    if (!polling.current) return;
+    // Already done — interval hasn't been cleared yet but we're past terminal
+    if (terminated.current) return;
 
     const result = await getVisitStatus(visitId);
 
@@ -44,18 +53,20 @@ export default function LiveQueueStatus({ visitId, initial }: Props) {
       consecutiveFailures.current = 0;
       setPollError(null);
       setStatus(result.data);
+
       // Flash the refresh indicator briefly
       setJustRefreshed(true);
       setTimeout(() => setJustRefreshed(false), 800);
 
-      // Stop polling on terminal states
+      // Reached a terminal state — mark done so the guard above stops
+      // future firings even if clearInterval hasn't run yet.
       if (
         result.data.your_turn ||
         result.data.status === "completed" ||
         result.data.status === "no_show" ||
         result.data.status === "cancelled"
       ) {
-        polling.current = false;
+        terminated.current = true;
       }
     } else {
       consecutiveFailures.current += 1;
@@ -69,14 +80,13 @@ export default function LiveQueueStatus({ visitId, initial }: Props) {
   }, [visitId]);
 
   useEffect(() => {
+    // Don't start the interval if we're already in a terminal state
+    // (e.g. page loaded directly onto a completed visit).
     if (isTerminal) return;
 
     const id = setInterval(poll, POLL_INTERVAL_MS);
-    return () => {
-      clearInterval(id);
-      polling.current = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Cleanup only clears the interval — does NOT touch terminated.
+    return () => clearInterval(id);
   }, [poll, isTerminal]);
 
   // ── Terminal: your turn ─────────────────────────────────────────
@@ -134,8 +144,7 @@ export default function LiveQueueStatus({ visitId, initial }: Props) {
   // ── Waiting view ────────────────────────────────────────────────
   const est = status.wait_estimate;
 
-  // Don't render "0–0 min" when the patient is next up and both bounds are 0.
-  // An estimate of zero is technically correct (no one ahead) but confusing to display.
+  // Don't render "0–0 min" when the patient is next and both bounds are 0.
   const hasUsefulEstimate =
     est != null &&
     (est.lower_bound_minutes > 0 || est.upper_bound_minutes > 0);
