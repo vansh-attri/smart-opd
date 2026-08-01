@@ -113,3 +113,122 @@ export async function getVisitStatus(visitId: string): Promise<StatusResult> {
     return { ok: false, status: 0, detail: "Network error" };
   }
 }
+
+// ── Reception dashboard types ──────────────────────────────────────
+
+/** GET /api/v1/doctors → 200 */
+export interface DoctorResponse {
+  id: string;
+  name: string;
+  department: string;
+  avg_consultation_minutes: number;
+  status: "available" | "in_consultation" | "on_break" | "off_duty";
+  created_at: string;
+}
+
+/** A single entry in GET /api/v1/queue/{doctor_id} */
+export interface QueueEntry {
+  visit_id: string;
+  patient_id: string;
+  patient_name: string;
+  token_number: number | null;
+  queue_position: number;
+  /** "booked" or "walk_in" — exact strings from backend */
+  source: "booked" | "walk_in";
+  status: string;
+  priority_flag: boolean;
+  check_in_time: string | null;
+  booked_slot_time: string | null;
+}
+
+/** GET /api/v1/queue/{doctor_id} → 200 */
+export interface LiveQueueResponse {
+  doctor_id: string;
+  date: string;
+  queue: QueueEntry[];
+  total_waiting: number;
+}
+
+/** GET /api/v1/queue/{doctor_id}/summary → 200 */
+export interface QueueSummaryResponse {
+  doctor_id: string;
+  date: string;
+  total_waiting: number;
+  in_consultation_token: number | null;
+  last_completed_token: number | null;
+}
+
+// ── Reception API calls ────────────────────────────────────────────
+
+/** GET /api/v1/doctors */
+export async function getDoctors(): Promise<DoctorResponse[]> {
+  const res = await fetch(`${API_BASE}/api/v1/doctors`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load doctors");
+  return res.json();
+}
+
+/** GET /api/v1/queue/{doctorId} */
+export async function getLiveQueue(
+  doctorId: string
+): Promise<LiveQueueResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/queue/${doctorId}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to load queue");
+  return res.json();
+}
+
+/** GET /api/v1/queue/{doctorId}/summary */
+export async function getQueueSummary(
+  doctorId: string
+): Promise<QueueSummaryResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/queue/${doctorId}/summary`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Failed to load summary");
+  return res.json();
+}
+
+/** PATCH /api/v1/queue/priority/{visitId} */
+export async function setPriority(
+  visitId: string,
+  priority: boolean
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/v1/queue/priority/${visitId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ priority }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail ?? "Failed to set priority");
+  }
+}
+
+/** POST /api/v1/queue/no-show/{visitId} */
+export async function markNoShow(visitId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/v1/queue/no-show/${visitId}`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail ?? "Failed to mark no-show");
+  }
+}
+
+/** PATCH /api/v1/doctors/{doctorId}/status */
+export async function updateDoctorStatus(
+  doctorId: string,
+  status: DoctorResponse["status"]
+): Promise<DoctorResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/doctors/${doctorId}/status`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail ?? "Failed to update doctor status");
+  }
+  return res.json();
+}
