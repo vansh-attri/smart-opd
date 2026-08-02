@@ -76,9 +76,12 @@ function ReceptionPageInner() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep URL in sync with selection
+  // Keep URL in sync with selection — only update if the param actually changed
+  // to avoid a router.replace → searchParams change → effect re-run loop.
   useEffect(() => {
     if (!selectedId) return;
+    const current = searchParams.get("doctor");
+    if (current === selectedId) return; // already correct, don't replace
     const params = new URLSearchParams(searchParams.toString());
     params.set("doctor", selectedId);
     router.replace(`/reception?${params.toString()}`, { scroll: false });
