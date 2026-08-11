@@ -130,6 +130,9 @@ class QueueSummaryResponse(BaseModel):
     in_consultation_token: int | None = Field(
         None, description="Token number of the patient currently in consultation"
     )
+    in_consultation_visit_id: uuid.UUID | None = Field(
+        None, description="visit_id of the patient currently in consultation"
+    )
     last_completed_token: int | None = Field(
         None, description="Token number of the most recently completed visit"
     )

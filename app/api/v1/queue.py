@@ -415,13 +415,21 @@ def get_queue_summary(
     total_waiting = len(queue_data)
 
     # Currently in consultation — scalar query, can't be cached in the
-    # queue Redis key (which only tracks checked_in visits)
-    in_consultation_token: int | None = (
-        db.query(Visit.token_number)
+    # queue Redis key (which only tracks checked_in visits).
+    # Fetch both token_number and id in one query so the doctor screen
+    # can call POST /queue/complete/{visit_id} without a second fetch.
+    in_consultation_row = (
+        db.query(Visit.token_number, Visit.id)
         .filter(Visit.doctor_id == doctor_id)
         .filter(Visit.visit_date == today)
         .filter(Visit.status == VisitStatus.in_consultation)
-        .scalar()
+        .first()
+    )
+    in_consultation_token: int | None = (
+        in_consultation_row[0] if in_consultation_row else None
+    )
+    in_consultation_visit_id = (
+        in_consultation_row[1] if in_consultation_row else None
     )
 
     # Last completed — most recently ended visit by consultation_end_time
@@ -440,5 +448,6 @@ def get_queue_summary(
         date=today.isoformat(),
         total_waiting=total_waiting,
         in_consultation_token=in_consultation_token,
+        in_consultation_visit_id=in_consultation_visit_id,
         last_completed_token=last_completed_token,
     )

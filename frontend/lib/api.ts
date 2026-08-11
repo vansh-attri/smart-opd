@@ -155,6 +155,8 @@ export interface QueueSummaryResponse {
   date: string;
   total_waiting: number;
   in_consultation_token: number | null;
+  /** visit_id of the patient currently in consultation — needed for Complete button */
+  in_consultation_visit_id: string | null;
   last_completed_token: number | null;
 }
 
