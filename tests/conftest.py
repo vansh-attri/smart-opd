@@ -57,6 +57,11 @@ def engine():
             "'completed', 'no_show', 'cancelled'); "
             "EXCEPTION WHEN duplicate_object THEN NULL; END $$"
         ))
+        conn.execute(sa.text(
+            "DO $$ BEGIN "
+            "CREATE TYPE user_role AS ENUM ('reception', 'doctor', 'admin'); "
+            "EXCEPTION WHEN duplicate_object THEN NULL; END $$"
+        ))
         conn.commit()
 
     # Create all tables at session start
@@ -70,6 +75,7 @@ def engine():
         conn.execute(sa.text("DROP TYPE IF EXISTS visit_status CASCADE"))
         conn.execute(sa.text("DROP TYPE IF EXISTS visit_source CASCADE"))
         conn.execute(sa.text("DROP TYPE IF EXISTS doctor_status CASCADE"))
+        conn.execute(sa.text("DROP TYPE IF EXISTS user_role CASCADE"))
         conn.commit()
 
     eng.dispose()

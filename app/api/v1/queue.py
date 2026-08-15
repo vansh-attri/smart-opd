@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.api.auth_deps import SessionUser, require_auth
 from app.api.deps import get_db, get_redis
 from app.core.config import get_ist_now, get_ist_today, settings
 from app.models.doctor import Doctor, DoctorStatus
@@ -73,11 +74,13 @@ def _handle_value_error(e: ValueError) -> HTTPException:
 def check_in(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
+    _: SessionUser = Depends(require_auth(roles=["reception", "admin"])),
 ):
     """Check in a patient (staff/reception endpoint): assign token and enter queue.
 
     The visit must be in 'registered' status.
     Returns 404 if visit doesn't exist, 409 if already checked in.
+    Requires: reception or admin role.
     """
     try:
         visit = service.mark_checked_in(visit_id)
@@ -90,12 +93,27 @@ def check_in(
 def call_next(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
+    db: Session = Depends(get_db),
+    current_user: SessionUser = Depends(require_auth(roles=["doctor", "admin"])),
 ):
     """Move a patient from queue into consultation.
 
     The visit must be in 'checked_in' status.
     Returns 404 if visit doesn't exist, 409 if not in queue.
+    Requires: doctor or admin role.
+    Doctor-role users can only call-next for visits belonging to THEIR doctor_id.
     """
+    # Doctor-scoped enforcement: a doctor can only act on their own queue
+    if current_user.role == "doctor":
+        visit_row = db.get(Visit, visit_id)
+        if visit_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"Visit {visit_id} not found")
+        if current_user.doctor_id is None or visit_row.doctor_id != current_user.doctor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not authorised to act on another doctor's queue",
+            )
     try:
         visit = service.mark_in_consultation(visit_id)
     except ValueError as e:
@@ -107,13 +125,27 @@ def call_next(
 def complete(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
+    db: Session = Depends(get_db),
+    current_user: SessionUser = Depends(require_auth(roles=["doctor", "admin"])),
 ):
     """Mark a consultation as completed.
 
     Records consultation history and updates doctor's average.
     The visit must be in 'in_consultation' status.
     Returns 404 if visit doesn't exist, 409 if not in consultation.
+    Requires: doctor or admin role.
+    Doctor-role users can only complete visits belonging to THEIR doctor_id.
     """
+    if current_user.role == "doctor":
+        visit_row = db.get(Visit, visit_id)
+        if visit_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"Visit {visit_id} not found")
+        if current_user.doctor_id is None or visit_row.doctor_id != current_user.doctor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not authorised to act on another doctor's queue",
+            )
     try:
         visit = service.mark_completed(visit_id)
     except ValueError as e:
@@ -125,12 +157,14 @@ def complete(
 def no_show(
     visit_id: uuid.UUID,
     service: QueueService = Depends(_get_queue_service),
+    _: SessionUser = Depends(require_auth(roles=["reception", "admin"])),
 ):
     """Mark a patient as no-show.
 
     Removes them from the queue and recalculates positions.
     The visit must be in 'checked_in' status.
     Returns 404 if visit doesn't exist, 409 if not in queue.
+    Requires: reception or admin role.
     """
     try:
         visit = service.mark_no_show(visit_id)
@@ -144,11 +178,13 @@ def set_priority(
     visit_id: uuid.UUID,
     payload: SetPriorityRequest,
     service: QueueService = Depends(_get_queue_service),
+    _: SessionUser = Depends(require_auth(roles=["reception", "admin"])),
 ):
     """Set or clear the priority flag on a visit.
 
     Triggers queue recalculation if the visit is in the active queue.
     Returns 404 if visit doesn't exist.
+    Requires: reception or admin role.
     """
     try:
         visit = service.set_priority(visit_id, payload.priority)
@@ -162,11 +198,13 @@ def get_live_queue(
     doctor_id: uuid.UUID,
     db: Session = Depends(get_db),
     redis_client: redis.Redis = Depends(get_redis),
+    _: SessionUser = Depends(require_auth(roles=["reception", "doctor", "admin"])),
 ):
     """Get the live queue for a doctor (staff/reception full view).
 
     Reads from Redis (fast path), falls back to DB on cache miss.
     Returns 404 if doctor doesn't exist.
+    Requires: any authenticated staff role.
     """
     doctor = db.get(Doctor, doctor_id)
     if not doctor:
@@ -226,53 +264,10 @@ def qr_checkin(
       - Row lock (here)      → prevents double-processing of one visit
       - Advisory lock (assign_token) → prevents token collisions across visits
     """
-    # Lock the visit row before reading status. This serializes concurrent
-    # check-in attempts on the same visit_id at the DB level.
-    # The lock is held until the transaction ends (commit or rollback).
-    visit = (
-        db.query(Visit)
-        .filter(Visit.id == visit_id)
-        .with_for_update()
-        .first()
-    )
-
-    # Case a: visit not found
-    if not visit:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Visit {visit_id} not found",
-        )
-
-    # Case b: already used / no longer valid
-    if visit.status != VisitStatus.registered:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"Visit is in '{visit.status.value}' status and cannot be "
-                f"checked in. QR code may have already been scanned."
-            ),
-        )
-
-    # Case c: booked visit scanned too far in advance
-    if visit.source == VisitSource.booked and visit.booked_slot_time is not None:
-        now = get_ist_now()
-        earliest_checkin = visit.booked_slot_time - timedelta(
-            hours=settings.CHECKIN_EARLY_WINDOW_HOURS
-        )
-        if now < earliest_checkin:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Too early to check in. Your appointment slot is at "
-                    f"{visit.booked_slot_time.isoformat()}. "
-                    f"Check-in opens at {earliest_checkin.isoformat()} "
-                    f"({settings.CHECKIN_EARLY_WINDOW_HOURS} hours before your slot)."
-                ),
-            )
-
-    # Case d: all clear — delegate to the queue service (advisory-lock protected)
+    # Delegate all status checks, row locking, and early-check-in validation
+    # to the queue service to ensure consistent concurrency (Row Lock -> Advisory Lock)
     try:
-        visit = service.mark_checked_in(visit_id)
+        visit = service.mark_checked_in(visit_id, allow_early=False)
     except ValueError as e:
         raise _handle_value_error(e)
 

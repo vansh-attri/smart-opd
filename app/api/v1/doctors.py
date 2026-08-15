@@ -10,6 +10,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.api.auth_deps import SessionUser, require_auth
 from app.api.deps import get_db
 from app.models.doctor import Doctor
 from app.schemas.doctor import DoctorCreate, DoctorResponse, DoctorStatusUpdate
@@ -59,11 +60,14 @@ def update_doctor_status(
     doctor_id: uuid.UUID,
     payload: DoctorStatusUpdate,
     db: Session = Depends(get_db),
+    _: SessionUser = Depends(require_auth(roles=["reception", "doctor", "admin"])),
 ):
     """Update a doctor's availability status.
 
     Valid values: available, in_consultation, on_break, off_duty.
     Returns 404 if the doctor doesn't exist.
+    Requires: any authenticated staff role.
+    (Reception sets doctor status manually; doctors set their own.)
     """
     doctor = db.get(Doctor, doctor_id)
     if not doctor:

@@ -82,6 +82,19 @@ class Settings(BaseSettings):
     # Frontend — used to build the check-in URL encoded in QR codes
     FRONTEND_BASE_URL: str = "http://localhost:3000"
 
+    # Auth — session management
+    # Session cookie name sent to browsers
+    SESSION_COOKIE_NAME: str = "opd_session"
+    # Session lifetime in seconds — 12 hours (one hospital shift)
+    SESSION_TTL_SECONDS: int = 43200
+    # Cookie domain — None means same-origin only (correct for dev + intranet)
+    SESSION_COOKIE_DOMAIN: str | None = None
+    # Set False only in development when running over plain HTTP
+    SESSION_COOKIE_SECURE: bool = False
+    # SECRET_KEY is used for future signed tokens; also documents the intent
+    # that this value must be set in production .env
+    SECRET_KEY: str = "change-me-in-production"
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
 
 

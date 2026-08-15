@@ -3,6 +3,14 @@
  *
  * Types mirror the exact Pydantic schemas in app/schemas/queue.py.
  * Field names are taken directly from the Python source — do not rename them.
+ *
+ * Auth note (Step 5):
+ *   All fetch calls include `credentials: "include"` so the browser
+ *   automatically sends the httpOnly session cookie on every request.
+ *   This is required for cross-origin requests (Next.js on :3000 →
+ *   FastAPI on :8000) when using cookie-based auth.
+ *   The backend CORS config sets allow_credentials=True + a specific
+ *   allow_origins list — the two settings must be in sync.
  */
 
 const API_BASE =
@@ -73,6 +81,7 @@ export async function postCheckin(visitId: string): Promise<CheckinResult> {
   try {
     const res = await fetch(`${API_BASE}/api/v1/checkin/${visitId}`, {
       method: "POST",
+      credentials: "include",
     });
     if (res.ok) {
       const data: CheckinResponse = await res.json();
@@ -100,6 +109,7 @@ export async function getVisitStatus(visitId: string): Promise<StatusResult> {
     const res = await fetch(`${API_BASE}/api/v1/visits/${visitId}/status`, {
       // Disable Next.js cache so every poll hits the backend fresh
       cache: "no-store",
+      credentials: "include",
     });
     if (res.ok) {
       const data: VisitStatusResponse = await res.json();
@@ -172,7 +182,10 @@ export interface QueueSummaryResponse {
 
 /** GET /api/v1/doctors */
 export async function getDoctors(): Promise<DoctorResponse[]> {
-  const res = await fetch(`${API_BASE}/api/v1/doctors`, { cache: "no-store" });
+  const res = await fetch(`${API_BASE}/api/v1/doctors`, {
+    cache: "no-store",
+    credentials: "include",
+  });
   if (!res.ok) throw new Error("Failed to load doctors");
   return res.json();
 }
@@ -183,6 +196,7 @@ export async function getLiveQueue(
 ): Promise<LiveQueueResponse> {
   const res = await fetch(`${API_BASE}/api/v1/queue/${doctorId}`, {
     cache: "no-store",
+    credentials: "include",
   });
   if (!res.ok) throw new Error("Failed to load queue");
   return res.json();
@@ -194,6 +208,7 @@ export async function getQueueSummary(
 ): Promise<QueueSummaryResponse> {
   const res = await fetch(`${API_BASE}/api/v1/queue/${doctorId}/summary`, {
     cache: "no-store",
+    credentials: "include",
   });
   if (!res.ok) throw new Error("Failed to load summary");
   return res.json();
@@ -208,6 +223,7 @@ export async function setPriority(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ priority }),
+    credentials: "include",
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -219,6 +235,7 @@ export async function setPriority(
 export async function markNoShow(visitId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/queue/no-show/${visitId}`, {
     method: "POST",
+    credentials: "include",
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -230,6 +247,7 @@ export async function markNoShow(visitId: string): Promise<void> {
 export async function callNext(visitId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/queue/call-next/${visitId}`, {
     method: "POST",
+    credentials: "include",
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -241,6 +259,7 @@ export async function callNext(visitId: string): Promise<void> {
 export async function completeConsultation(visitId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/queue/complete/${visitId}`, {
     method: "POST",
+    credentials: "include",
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -257,10 +276,79 @@ export async function updateDoctorStatus(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status }),
+    credentials: "include",
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail ?? "Failed to update doctor status");
   }
   return res.json();
+}
+
+// ── Auth types ─────────────────────────────────────────────────────
+
+/** GET /api/v1/auth/me → 200 */
+export interface MeResponse {
+  user_id: string;
+  username: string;
+  role: "reception" | "doctor" | "admin";
+  /** Only set when role === "doctor" */
+  doctor_id: string | null;
+  display_name: string;
+}
+
+// ── Auth API calls ─────────────────────────────────────────────────
+
+/**
+ * POST /api/v1/auth/login
+ * Returns the user identity on success, null on failure.
+ */
+export async function login(
+  username: string,
+  password: string
+): Promise<{ ok: true; user: MeResponse } | { ok: false; detail: string }> {
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+      credentials: "include",
+    });
+    if (res.ok) {
+      const data = await res.json();
+      return { ok: true, user: data.user as MeResponse };
+    }
+    const err = await res.json().catch(() => ({ detail: "Login failed" }));
+    return { ok: false, detail: err.detail ?? "Login failed" };
+  } catch {
+    return { ok: false, detail: "Network error" };
+  }
+}
+
+/**
+ * POST /api/v1/auth/logout
+ * Always resolves — failure is non-fatal (cookie will expire anyway).
+ */
+export async function logout(): Promise<void> {
+  await fetch(`${API_BASE}/api/v1/auth/logout`, {
+    method: "POST",
+    credentials: "include",
+  }).catch(() => {/* best-effort */});
+}
+
+/**
+ * GET /api/v1/auth/me
+ * Returns the current user or null if not authenticated.
+ */
+export async function getMe(): Promise<MeResponse | null> {
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/auth/me`, {
+      cache: "no-store",
+      credentials: "include",
+    });
+    if (res.ok) return res.json();
+    return null;
+  } catch {
+    return null;
+  }
 }

@@ -7,6 +7,15 @@ transaction rollback for isolation (same setup as existing test files).
 The client fixture overrides get_db with the per-test transactional
 session so HTTP requests and direct DB queries share the same connection
 and see each other's unflushed data.
+
+Auth note (Step 5):
+  Staff-facing endpoints (check-in, call-next, complete, no-show,
+  priority, live-queue) now require a valid session cookie.
+  The `client` fixture seeds a reception user + a doctor user into
+  fakeredis on every test so that calls to those endpoints succeed
+  without each test knowing about auth.  The per-test `doctor` fixture
+  is the *same* Doctor row that the doctor-user is linked to, so
+  doctor-scoped endpoints also work.
 """
 
 import threading
@@ -21,7 +30,9 @@ from sqlalchemy.orm import Session
 from app.core.config import IST, settings
 from app.models.doctor import Doctor, DoctorStatus
 from app.models.patient import Patient
+from app.models.user import User, UserRole
 from app.models.visit import Visit, VisitSource, VisitStatus
+from app.services.auth_service import create_session, hash_password
 from tests.conftest import create_patient, create_visit
 
 
@@ -34,11 +45,33 @@ def client(db_session):
 
     Overrides get_db AND get_redis so that all requests use the same
     session (and a fresh fakeredis instance) as the test itself.
+
+    Seeds an admin user into the session and an admin session token into
+    fakeredis.  Admin role is permitted on every protected staff endpoint
+    (check-in, call-next, complete, no-show, priority, live-queue, doctor
+    status) so all existing test call-sites work unchanged.
     """
     from app.api.deps import get_db, get_redis
     from app.main import app
 
     fake_redis = fakeredis.FakeRedis(decode_responses=True)
+
+    # Seed a single admin user — admin role is permitted on ALL protected
+    # staff endpoints (check-in, call-next, complete, no-show, priority,
+    # live-queue, doctor status).  Using one role avoids needing two
+    # separate cookies in the existing test calls.
+    admin_user = User(
+        username="admin_step2b",
+        hashed_password=hash_password("x"),
+        role=UserRole.admin,
+        display_name="Test Admin",
+        is_active=True,
+    )
+    db_session.add(admin_user)
+    db_session.flush()
+
+    # Create session token in fakeredis
+    admin_token = create_session(fake_redis, admin_user)
 
     def _override_get_db():
         yield db_session
@@ -48,7 +81,9 @@ def client(db_session):
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_redis] = _override_get_redis
-    yield TestClient(app)
+
+    tc = TestClient(app, cookies={settings.SESSION_COOKIE_NAME: admin_token})
+    yield tc
     app.dependency_overrides.clear()
 
 
@@ -436,17 +471,133 @@ class TestDoubleScanConcurrency:
         )
 
         # ── Cleanup ──
-        cleanup = Session(bind=engine)
+        cleanup_session = Session(bind=engine)
         try:
-            cleanup.query(Visit).filter(Visit.id == visit_id).delete(
+            cleanup_session.query(Visit).filter(Visit.id == visit_id).delete(
                 synchronize_session=False
             )
-            cleanup.query(Patient).filter(Patient.id == patient_id).delete(
+            cleanup_session.query(Patient).filter(Patient.id == patient_id).delete(
                 synchronize_session=False
             )
-            cleanup.query(Doctor).filter(Doctor.id == doctor_id).delete(
+            cleanup_session.query(Doctor).filter(Doctor.id == doctor_id).delete(
                 synchronize_session=False
             )
-            cleanup.commit()
+            cleanup_session.commit()
         finally:
-            cleanup.close()
+            cleanup_session.close()
+
+    def test_concurrent_qr_and_staff_checkin_deadlock(self, engine):
+        """One thread hits QR check-in, the other hits staff check-in for the same visit.
+        Proves that the lock ordering (Row Lock -> Advisory Lock) is unified and no
+        deadlock occurs. Exactly one gets 200, exactly one gets 409.
+        """
+        setup_session = Session(bind=engine)
+        try:
+            doctor = Doctor(
+                name="Dr. Deadlock",
+                department="Testing",
+                avg_consultation_minutes=10.0,
+                status=DoctorStatus.available,
+            )
+            setup_session.add(doctor)
+            setup_session.flush()
+
+            patient = Patient(name="Deadlock Tester", phone="8888888888")
+            setup_session.add(patient)
+            setup_session.flush()
+
+            visit = Visit(
+                patient_id=patient.id,
+                doctor_id=doctor.id,
+                source=VisitSource.walk_in,
+            )
+            setup_session.add(visit)
+            setup_session.commit()
+
+            visit_id = visit.id
+            doctor_id = doctor.id
+            patient_id = patient.id
+        finally:
+            setup_session.close()
+
+        results: dict[str, int] = {}
+        errors: list[Exception] = []
+        import threading
+        barrier = threading.Barrier(2, timeout=10)
+
+        def worker(name: str, endpoint: str):
+            from fastapi import FastAPI
+            from sqlalchemy.orm import Session as SASession
+            import fakeredis
+            from app.api.deps import get_db, get_redis
+            from app.api.v1.router import router as v1_router
+            from app.models.user import User, UserRole
+            from app.services.auth_service import create_session, hash_password
+            from app.core.config import settings as _settings
+            from fastapi.testclient import TestClient
+
+            session = SASession(bind=engine)
+            fake_redis = fakeredis.FakeRedis(decode_responses=True)
+
+            isolated_app = FastAPI()
+            isolated_app.include_router(v1_router)
+            isolated_app.dependency_overrides[get_db] = lambda: (yield session)
+            isolated_app.dependency_overrides[get_redis] = lambda: fake_redis
+
+            # Seed an in-memory admin user (not persisted to DB — only needed
+            # for session payload in Redis) and create a session token.
+            import uuid as _uuid
+            admin_user = User(
+                id=_uuid.uuid4(),
+                username=f"deadlock_admin_{name}",
+                hashed_password=hash_password("x"),
+                role=UserRole.admin,
+                display_name="Deadlock Admin",
+                is_active=True,
+            )
+            admin_token = create_session(fake_redis, admin_user)
+
+            try:
+                test_client = TestClient(isolated_app, raise_server_exceptions=False)
+                barrier.wait()
+                # QR endpoint is unauthenticated; staff endpoint needs cookie
+                if "check-in" in endpoint and "queue" in endpoint:
+                    resp = test_client.post(
+                        endpoint,
+                        cookies={_settings.SESSION_COOKIE_NAME: admin_token},
+                    )
+                else:
+                    resp = test_client.post(endpoint)
+                results[name] = resp.status_code
+            except Exception as e:
+                errors.append(e)
+            finally:
+                session.close()
+
+        t1 = threading.Thread(target=worker, args=("QR", f"/api/v1/checkin/{visit_id}"))
+        t2 = threading.Thread(target=worker, args=("Staff", f"/api/v1/queue/check-in/{visit_id}"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=20)
+        t2.join(timeout=20)
+
+        assert not errors, f"Worker threads raised exceptions: {errors}"
+
+        codes = list(results.values())
+        assert codes.count(200) == 1, f"Expected exactly one 200, got: {results}"
+        assert codes.count(409) == 1, f"Expected exactly one 409, got: {results}"
+
+        cleanup_session = Session(bind=engine)
+        try:
+            cleanup_session.query(Visit).filter(Visit.id == visit_id).delete(
+                synchronize_session=False
+            )
+            cleanup_session.query(Patient).filter(Patient.id == patient_id).delete(
+                synchronize_session=False
+            )
+            cleanup_session.query(Doctor).filter(Doctor.id == doctor_id).delete(
+                synchronize_session=False
+            )
+            cleanup_session.commit()
+        finally:
+            cleanup_session.close()

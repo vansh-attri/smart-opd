@@ -604,3 +604,116 @@ class TestAdvisoryLockConcurrency:
             cleanup_session.commit()
         finally:
             cleanup_session.close()
+
+    def test_concurrent_mark_in_consultation(self, engine):
+        """Two threads call mark_in_consultation simultaneously for the same doctor
+        on two different eligible checked_in patients.
+        The advisory lock should serialize them so one succeeds and one raises a
+        ValueError (409 Conflict), preventing two patients from being in consultation
+        at once.
+        """
+        import threading
+        import fakeredis
+        from sqlalchemy.orm import Session as SASession
+        from app.core.config import get_ist_today
+        from app.models.doctor import Doctor, DoctorStatus
+        from app.models.patient import Patient
+        from app.models.visit import Visit, VisitSource, VisitStatus
+        from app.services.queue_service import QueueService
+
+        # ── Setup: create doctor + 2 checked_in patients ──
+        setup_session = SASession(bind=engine)
+        today = get_ist_today()
+        try:
+            doctor = Doctor(
+                name="Dr. Consult Race",
+                department="Testing",
+                avg_consultation_minutes=10.0,
+                status=DoctorStatus.available,
+            )
+            setup_session.add(doctor)
+            setup_session.flush()
+
+            patient_a = Patient(name="Thread-A Patient", phone="1111111112")
+            patient_b = Patient(name="Thread-B Patient", phone="2222222223")
+            setup_session.add_all([patient_a, patient_b])
+            setup_session.flush()
+
+            visit_a = Visit(
+                patient_id=patient_a.id,
+                doctor_id=doctor.id,
+                source=VisitSource.walk_in,
+                status=VisitStatus.checked_in,
+                token_number=1,
+                visit_date=today,
+            )
+            visit_b = Visit(
+                patient_id=patient_b.id,
+                doctor_id=doctor.id,
+                source=VisitSource.walk_in,
+                status=VisitStatus.checked_in,
+                token_number=2,
+                visit_date=today,
+            )
+            setup_session.add_all([visit_a, visit_b])
+            setup_session.commit()
+
+            doctor_id = doctor.id
+            patient_a_id = patient_a.id
+            patient_b_id = patient_b.id
+            visit_a_id = visit_a.id
+            visit_b_id = visit_b.id
+        finally:
+            setup_session.close()
+
+        # ── Race: two threads call mark_in_consultation concurrently ──
+        barrier = threading.Barrier(2, timeout=10)
+        results: dict[str, str | Exception] = {}
+
+        def consult_worker(name: str, visit_id):
+            session = SASession(bind=engine)
+            try:
+                fake_redis = fakeredis.FakeRedis(decode_responses=True)
+                svc = QueueService(db=session, redis_client=fake_redis)
+
+                barrier.wait()
+                visit = svc.mark_in_consultation(visit_id)
+                results[name] = "SUCCESS"
+            except Exception as exc:
+                results[name] = exc
+            finally:
+                session.close()
+
+        t1 = threading.Thread(target=consult_worker, args=("A", visit_a_id))
+        t2 = threading.Thread(target=consult_worker, args=("B", visit_b_id))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        # ── Cleanup ──
+        cleanup_session = SASession(bind=engine)
+        try:
+            cleanup_session.query(Visit).filter(
+                Visit.id.in_([visit_a_id, visit_b_id])
+            ).delete(synchronize_session=False)
+            cleanup_session.query(Patient).filter(
+                Patient.id.in_([patient_a_id, patient_b_id])
+            ).delete(synchronize_session=False)
+            cleanup_session.query(Doctor).filter(
+                Doctor.id == doctor_id
+            ).delete(synchronize_session=False)
+            cleanup_session.commit()
+        finally:
+            cleanup_session.close()
+
+        # ── Assert: exactly one success, exactly one ValueError ──
+        successes = [name for name, res in results.items() if res == "SUCCESS"]
+        exceptions = [name for name, res in results.items() if isinstance(res, ValueError)]
+
+        assert len(successes) == 1, (
+            f"Expected exactly 1 success, got {len(successes)}: {results}"
+        )
+        assert len(exceptions) == 1, (
+            f"Expected exactly 1 ValueError, got {len(exceptions)}: {results}"
+        )

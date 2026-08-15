@@ -50,32 +50,38 @@ class QueueService:
     # Public API
     # ──────────────────────────────────────────────
 
-    def assign_token(self, visit_id: uuid.UUID) -> Visit:
+    def assign_token(self, visit_id: uuid.UUID, allow_early: bool = True) -> Visit:
         """Check in a patient: assign the next sequential token for this doctor today.
 
         Business rule: Token numbers are sequential per doctor per day, starting
-        at 1. They reset at midnight IST. This function uses SELECT FOR UPDATE
-        to acquire a row-level lock on the doctor's visits for today before
-        reading the current max token. This serializes concurrent check-ins for
-        the same doctor, preventing duplicate token numbers even when multiple
-        reception staff operate simultaneously.
+        at 1. They reset at midnight IST. 
 
-        Combined with the DB-level UNIQUE(doctor_id, visit_date, token_number)
-        constraint, this provides belt-and-suspenders protection against
-        duplicate tokens.
+        Concurrency: 
+        1. A row-level lock (FOR UPDATE) is acquired on the visit FIRST. This 
+           prevents double-check-ins for the same visit.
+        2. An advisory lock is acquired SECOND. This serializes token assignment 
+           across DIFFERENT visits for the same doctor.
 
         State transition: registered → checked_in
 
         Args:
             visit_id: The visit to check in.
+            allow_early: If False, enforces the CHECKIN_EARLY_WINDOW_HOURS rule.
 
         Returns:
             The updated Visit with token_number, check_in_time, and status set.
 
         Raises:
-            ValueError: If visit doesn't exist or is not in 'registered' status.
+            ValueError: If visit doesn't exist, is not 'registered', or is too early.
         """
-        visit = self.db.get(Visit, visit_id)
+        # 1. Acquire row lock first to serialize concurrent check-ins on THIS visit,
+        # and to guarantee Row Lock -> Advisory Lock acquisition order system-wide.
+        visit = (
+            self.db.query(Visit)
+            .filter(Visit.id == visit_id)
+            .with_for_update()
+            .first()
+        )
         if not visit:
             raise ValueError(f"Visit {visit_id} not found")
         if visit.status != VisitStatus.registered:
@@ -83,6 +89,22 @@ class QueueService:
                 f"Visit {visit_id} is in '{visit.status.value}' status, "
                 f"expected 'registered'. Cannot check in."
             )
+
+        # Early check-in validation (must happen inside the row lock)
+        if not allow_early and visit.source == VisitSource.booked and visit.booked_slot_time is not None:
+            from datetime import timedelta
+            from app.core.config import settings
+            now = get_ist_now()
+            earliest_checkin = visit.booked_slot_time - timedelta(
+                hours=settings.CHECKIN_EARLY_WINDOW_HOURS
+            )
+            if now < earliest_checkin:
+                raise ValueError(
+                    f"Too early to check in. Your appointment slot is at "
+                    f"{visit.booked_slot_time.isoformat()}. "
+                    f"Check-in opens at {earliest_checkin.isoformat()} "
+                    f"({settings.CHECKIN_EARLY_WINDOW_HOURS} hours before your slot)."
+                )
 
         today = get_ist_today()
         now = get_ist_now()
@@ -211,8 +233,8 @@ class QueueService:
 
         return queue_data
 
-    def mark_checked_in(self, visit_id: uuid.UUID) -> Visit:
-        """Check in a patient — alias for assign_token.
+    def mark_checked_in(self, visit_id: uuid.UUID, allow_early: bool = True) -> Visit:
+        """Check in a patient — alias for assign_token, with early check-in logic.
 
         Business rule: This is the primary entry point for the check-in
         flow. It assigns a token, sets check-in time, and recalculates
@@ -220,14 +242,15 @@ class QueueService:
 
         Args:
             visit_id: The visit to check in.
+            allow_early: If False, booked patients scanned too far in advance are rejected.
 
         Returns:
             The updated Visit.
 
         Raises:
-            ValueError: If visit doesn't exist or is not in 'registered' status.
+            ValueError: If visit doesn't exist, is not in 'registered' status, or is too early.
         """
-        return self.assign_token(visit_id)
+        return self.assign_token(visit_id, allow_early=allow_early)
 
     def mark_in_consultation(self, visit_id: uuid.UUID) -> Visit:
         """Move a patient from the queue into consultation.
@@ -257,10 +280,19 @@ class QueueService:
                 f"expected 'checked_in'. Cannot start consultation."
             )
 
-        # Ensure doctor does not already have a patient in consultation for today
+        # Acquire a Postgres advisory lock scoped to this doctor+date.
+        # This serializes ALL concurrent queue mutations for the same doctor
+        # (check-ins, call-next, complete), preventing TOCTOU races.
         today = visit.visit_date or get_ist_today()
+        lock_key = f"{visit.doctor_id}{today.isoformat()}"
+        self.db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": lock_key},
+        )
+
+        # Ensure doctor does not already have a patient in consultation for today
         existing = (
-            self.db.query(Visit)
+            self.db.query(Visit.id)
             .filter(Visit.doctor_id == visit.doctor_id)
             .filter(Visit.visit_date == today)
             .filter(Visit.status == VisitStatus.in_consultation)
@@ -269,7 +301,8 @@ class QueueService:
         )
         if existing:
             raise ValueError(
-                f"Doctor already has a patient (Token #{existing.token_number}) in consultation."
+                f"Doctor {visit.doctor_id} already has a patient in consultation. "
+                "Complete the current consultation before calling next."
             )
 
         visit.status = VisitStatus.in_consultation
@@ -318,8 +351,16 @@ class QueueService:
         if visit.status != VisitStatus.in_consultation:
             raise ValueError(
                 f"Visit {visit_id} is in '{visit.status.value}' status, "
-                f"expected 'in_consultation'. Cannot mark completed."
+                f"expected 'in_consultation'. Cannot complete."
             )
+
+        # Acquire advisory lock before modifying the queue state
+        today = visit.visit_date or get_ist_today()
+        lock_key = f"{visit.doctor_id}{today.isoformat()}"
+        self.db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": lock_key},
+        )
 
         now = get_ist_now()
         visit.status = VisitStatus.completed

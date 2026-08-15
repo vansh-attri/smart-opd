@@ -9,6 +9,9 @@ pydantic[email]>=2.7
 python-dotenv>=1.0
 qrcode>=7.4
 Pillow>=10.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.2.1
+python-multipart==0.0.9
 
 # Testing
 pytest>=8.0
