@@ -157,6 +157,14 @@ export interface QueueSummaryResponse {
   in_consultation_token: number | null;
   /** visit_id of the patient currently in consultation — needed for Complete button */
   in_consultation_visit_id: string | null;
+  /** Patient name of the visit currently in consultation — shown in Panel 1 */
+  in_consultation_patient_name: string | null;
+  /**
+   * ISO-8601 datetime (IST) when the current consultation started.
+   * Use Date.parse(in_consultation_start_time) for epoch-ms arithmetic;
+   * the browser's local timezone has no effect on the elapsed duration.
+   */
+  in_consultation_start_time: string | null;
   last_completed_token: number | null;
 }
 
@@ -215,6 +223,28 @@ export async function markNoShow(visitId: string): Promise<void> {
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail ?? "Failed to mark no-show");
+  }
+}
+
+/** POST /api/v1/queue/call-next/{visitId} */
+export async function callNext(visitId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/v1/queue/call-next/${visitId}`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail ?? "Failed to call next patient");
+  }
+}
+
+/** POST /api/v1/queue/complete/{visitId} */
+export async function completeConsultation(visitId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/v1/queue/complete/${visitId}`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail ?? "Failed to complete consultation");
   }
 }
 

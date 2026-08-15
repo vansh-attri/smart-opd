@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, get_redis
 from app.core.config import get_ist_now, get_ist_today, settings
 from app.models.doctor import Doctor, DoctorStatus
+from app.models.patient import Patient
 from app.models.visit import Visit, VisitSource, VisitStatus
 from app.schemas.queue import (
     CheckinResponse,
@@ -416,10 +417,17 @@ def get_queue_summary(
 
     # Currently in consultation — scalar query, can't be cached in the
     # queue Redis key (which only tracks checked_in visits).
-    # Fetch both token_number and id in one query so the doctor screen
-    # can call POST /queue/complete/{visit_id} without a second fetch.
+    # Fetch token_number, visit_id, patient name, and consultation_start_time
+    # in one join so the doctor screen has everything it needs without a
+    # second request. No extra DB queries vs. the previous version.
     in_consultation_row = (
-        db.query(Visit.token_number, Visit.id)
+        db.query(
+            Visit.token_number,
+            Visit.id,
+            Patient.name,
+            Visit.consultation_start_time,
+        )
+        .join(Patient, Patient.id == Visit.patient_id)
         .filter(Visit.doctor_id == doctor_id)
         .filter(Visit.visit_date == today)
         .filter(Visit.status == VisitStatus.in_consultation)
@@ -430,6 +438,15 @@ def get_queue_summary(
     )
     in_consultation_visit_id = (
         in_consultation_row[1] if in_consultation_row else None
+    )
+    in_consultation_patient_name: str | None = (
+        in_consultation_row[2] if in_consultation_row else None
+    )
+    # Serialize start_time as ISO-8601 string; frontend uses Date.parse()
+    # for epoch-ms arithmetic — timezone of the parsing browser is irrelevant.
+    _start_time = in_consultation_row[3] if in_consultation_row else None
+    in_consultation_start_time: str | None = (
+        _start_time.isoformat() if _start_time is not None else None
     )
 
     # Last completed — most recently ended visit by consultation_end_time
@@ -449,5 +466,7 @@ def get_queue_summary(
         total_waiting=total_waiting,
         in_consultation_token=in_consultation_token,
         in_consultation_visit_id=in_consultation_visit_id,
+        in_consultation_patient_name=in_consultation_patient_name,
+        in_consultation_start_time=in_consultation_start_time,
         last_completed_token=last_completed_token,
     )

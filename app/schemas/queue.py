@@ -120,6 +120,11 @@ class QueueSummaryResponse(BaseModel):
 
     Intentionally small — meant to be polled frequently without the
     overhead of returning every patient's details.
+
+    in_consultation_patient_name and in_consultation_start_time are added
+    for the doctor screen's current-patient panel and live timer. Both come
+    from the same in-consultation Visit row already fetched for the token/id
+    fields, so they cost no additional DB queries.
     """
 
     doctor_id: uuid.UUID
@@ -132,6 +137,16 @@ class QueueSummaryResponse(BaseModel):
     )
     in_consultation_visit_id: uuid.UUID | None = Field(
         None, description="visit_id of the patient currently in consultation"
+    )
+    in_consultation_patient_name: str | None = Field(
+        None, description="Patient name of the visit currently in consultation"
+    )
+    in_consultation_start_time: str | None = Field(
+        None,
+        description=(
+            "ISO-8601 datetime (IST) when the current consultation started. "
+            "Parse with Date.parse() for timezone-safe elapsed-time arithmetic."
+        ),
     )
     last_completed_token: int | None = Field(
         None, description="Token number of the most recently completed visit"

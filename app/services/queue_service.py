@@ -257,6 +257,21 @@ class QueueService:
                 f"expected 'checked_in'. Cannot start consultation."
             )
 
+        # Ensure doctor does not already have a patient in consultation for today
+        today = visit.visit_date or get_ist_today()
+        existing = (
+            self.db.query(Visit)
+            .filter(Visit.doctor_id == visit.doctor_id)
+            .filter(Visit.visit_date == today)
+            .filter(Visit.status == VisitStatus.in_consultation)
+            .filter(Visit.id != visit_id)
+            .first()
+        )
+        if existing:
+            raise ValueError(
+                f"Doctor already has a patient (Token #{existing.token_number}) in consultation."
+            )
+
         visit.status = VisitStatus.in_consultation
         visit.consultation_start_time = get_ist_now()
         visit.queue_position = None  # No longer in the queue
