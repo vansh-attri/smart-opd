@@ -89,6 +89,8 @@ const STEP_LABELS = ["Department", "Doctor", "Date & slot", "Your details"];
 function jsDayToOurDay(jsDay: number): number {
   return jsDay === 0 ? 6 : jsDay - 1;
 }
+
+const INPUT_CLASS =
   "w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-shadow";
 const INPUT_ERROR_CLASS =
   "w-full rounded-xl border border-red-400 bg-white px-4 py-3 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-red-400 focus:border-transparent transition-shadow";
@@ -685,9 +687,9 @@ function DoctorIcon({ className = "w-5 h-5" }: { className?: string }) {
   );
 }
 
-function ChevronRight({ className = "w-5 h-5" }: { className?: string }) {
+function ChevronRight({ className = "" }: { className?: string }) {
   return (
-    <svg className={className} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+    <svg className={`w-5 h-5 shrink-0 ${className}`} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
       <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
     </svg>
   );
