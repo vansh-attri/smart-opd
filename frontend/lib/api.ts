@@ -134,6 +134,21 @@ export interface DoctorResponse {
   avg_consultation_minutes: number;
   status: "available" | "in_consultation" | "on_break" | "off_duty";
   created_at: string;
+  // Schedule fields — null if doctor hasn't configured their schedule yet
+  working_days: number[] | null;
+  slot_start_time: string | null;
+  slot_end_time: string | null;
+  slot_duration_minutes: number | null;
+}
+
+/** GET /api/v1/doctors/{doctorId}/slots?date=YYYY-MM-DD → 200 */
+export interface SlotResponse {
+  /** ISO-8601 datetime string with IST timezone offset */
+  slot_datetime: string;
+  /** Human-readable label e.g. "9:00 AM" */
+  label: string;
+  /** True if already booked — show as unavailable */
+  booked: boolean;
 }
 
 /** A single entry in GET /api/v1/queue/{doctor_id} */
@@ -187,6 +202,23 @@ export async function getDoctors(): Promise<DoctorResponse[]> {
     credentials: "include",
   });
   if (!res.ok) throw new Error("Failed to load doctors");
+  return res.json();
+}
+
+/** GET /api/v1/doctors/{doctorId}/slots?date=YYYY-MM-DD */
+export async function getDoctorSlots(
+  doctorId: string,
+  date: string // YYYY-MM-DD
+): Promise<SlotResponse[]> {
+  const res = await fetch(
+    `${API_BASE}/api/v1/doctors/${doctorId}/slots?date=${date}`,
+    { cache: "no-store", credentials: "include" }
+  );
+  if (res.status === 409) {
+    // Doctor has no schedule configured
+    return [];
+  }
+  if (!res.ok) throw new Error("Failed to load slots");
   return res.json();
 }
 
