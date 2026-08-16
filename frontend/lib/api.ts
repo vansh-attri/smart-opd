@@ -285,6 +285,115 @@ export async function updateDoctorStatus(
   return res.json();
 }
 
+// ── Patient registration types ─────────────────────────────────────
+
+/**
+ * POST /api/v1/register/booked and POST /api/v1/register/walkin → 201
+ * Field names match RegistrationResponse in app/schemas/registration.py exactly.
+ */
+export interface RegistrationResponse {
+  visit_id: string;
+  source: "booked" | "walk_in";
+  status: string;
+  /** ISO-8601 datetime string — null for walk-ins */
+  booked_slot_time: string | null;
+  created_at: string;
+  patient: {
+    id: string;
+    name: string;
+    phone: string;
+    email: string | null;
+  };
+  doctor: {
+    id: string;
+    name: string;
+    department: string;
+    status: string;
+  };
+  /** Base64-encoded PNG of the check-in QR code */
+  qr_code_base64: string;
+}
+
+export type RegistrationResult =
+  | { ok: true; data: RegistrationResponse }
+  | { ok: false; status: number; detail: string };
+
+// ── Patient registration API calls ─────────────────────────────────
+
+/**
+ * POST /api/v1/register/booked
+ * No auth required — patient-facing endpoint.
+ */
+export async function registerBooked(payload: {
+  name: string;
+  phone: string;
+  email?: string;
+  doctor_id: string;
+  booked_slot_time: string; // ISO-8601
+}): Promise<RegistrationResult> {
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/register/booked`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      credentials: "include",
+    });
+    if (res.ok) {
+      const data: RegistrationResponse = await res.json();
+      return { ok: true, data };
+    }
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    // FastAPI 422 wraps errors differently — flatten to a single string
+    let detail: string = "Registration failed";
+    if (err.detail) {
+      if (typeof err.detail === "string") {
+        detail = err.detail;
+      } else if (Array.isArray(err.detail)) {
+        detail = err.detail.map((e: { msg?: string }) => e.msg ?? String(e)).join("; ");
+      }
+    }
+    return { ok: false, status: res.status, detail };
+  } catch {
+    return { ok: false, status: 0, detail: "Network error" };
+  }
+}
+
+/**
+ * POST /api/v1/register/walkin
+ * No auth required — patient-facing endpoint.
+ */
+export async function registerWalkin(payload: {
+  name: string;
+  phone: string;
+  email?: string;
+  doctor_id: string;
+}): Promise<RegistrationResult> {
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/register/walkin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      credentials: "include",
+    });
+    if (res.ok) {
+      const data: RegistrationResponse = await res.json();
+      return { ok: true, data };
+    }
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    let detail: string = "Registration failed";
+    if (err.detail) {
+      if (typeof err.detail === "string") {
+        detail = err.detail;
+      } else if (Array.isArray(err.detail)) {
+        detail = err.detail.map((e: { msg?: string }) => e.msg ?? String(e)).join("; ");
+      }
+    }
+    return { ok: false, status: res.status, detail };
+  } catch {
+    return { ok: false, status: 0, detail: "Network error" };
+  }
+}
+
 // ── Auth types ─────────────────────────────────────────────────────
 
 /** GET /api/v1/auth/me → 200 */

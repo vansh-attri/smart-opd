@@ -19,9 +19,9 @@ Why Redis for sessions (not a sessions DB table):
 """
 
 import json
+import logging
 import secrets
 import uuid
-import warnings
 from typing import Any
 
 import redis
@@ -31,17 +31,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.user import User
 
-# Suppress the spurious passlib/bcrypt version warning caused by bcrypt 4.x
-# removing the __about__ attribute that passlib 1.7.4 looks for.
-# The hashing and verification work correctly despite this warning.
-warnings.filterwarnings(
-    "ignore",
-    message=".*error reading bcrypt version.*",
-    category=UserWarning,
-)
+# passlib 1.7.4 calls log.warning("(trapped) error reading bcrypt version")
+# when it can't find bcrypt.__about__.__version__ (removed in bcrypt 4.x).
+# The hashing works correctly despite this.  Silence that specific logger
+# rather than all of passlib so genuine passlib warnings remain visible.
+logging.getLogger("passlib.handlers.bcrypt").setLevel(logging.ERROR)
 
-# bcrypt cost factor via passlib — work factor auto-calibrated at 12 rounds,
-# adequate for a hospital intranet where login throughput is low.
+# bcrypt cost factor via passlib — 12 rounds, adequate for a hospital
+# intranet where login throughput is low.
 _pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 SESSION_PREFIX = "session:"
