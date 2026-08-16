@@ -100,6 +100,16 @@ export default function Home() {
           </p>
         </div>
       </main>
+
+      {/* Footer — staff login link, intentionally low-profile */}
+      <footer className="max-w-2xl mx-auto px-6 pb-6 text-center">
+        <Link
+          href="/login"
+          className="text-xs text-slate-300 hover:text-slate-500 transition-colors"
+        >
+          Staff login →
+        </Link>
+      </footer>
     </div>
   );
 }

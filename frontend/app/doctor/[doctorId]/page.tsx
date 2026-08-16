@@ -28,10 +28,27 @@
  *   The Call Next button is not rendered (absent from DOM) when
  *   summary.in_consultation_visit_id is non-null. The backend also enforces
  *   this with a 409 if call-next is attempted while someone is in_consultation.
+ *
+ * Step 7 changes:
+ *   - Wrapped in StaffGuard (auth + role enforcement).
+ *   - After guard clears, compare params.doctorId against user.doctor_id from
+ *     the session. Mismatch → router.replace to own URL. This is a UX fix on
+ *     top of the backend 403 — not a replacement for it.
+ *   - Inline header removed — replaced by <StaffNav />.
+ *   - All queue poll logic, panels, call-next, complete, timer UNCHANGED.
+ *
+ * Route stays /doctor/[doctorId] (not changed to a fixed /doctor/dashboard)
+ * because:
+ *   (a) login/page.tsx already routes the doctor to /doctor/{their-id}, so
+ *       the correct URL is always auto-populated at login — no manual typing.
+ *   (b) Keeping a param in the URL makes the mismatch-redirect logic trivial
+ *       and consistent: wrong id → replace with own id.
+ *   (c) Changing to a fixed route would add an extra redirect hop and break
+ *       the login redirect without touching api.ts/login/page.tsx.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import {
   callNext,
   completeConsultation,
@@ -39,10 +56,13 @@ import {
   getLiveQueue,
   getQueueSummary,
   LiveQueueResponse,
+  MeResponse,
   QueueEntry,
   QueueSummaryResponse,
 } from "@/lib/api";
 import { DOCTOR_POLL_INTERVAL_MS } from "@/lib/constants";
+import StaffGuard from "@/components/StaffGuard";
+import StaffNav from "@/components/StaffNav";
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -358,13 +378,38 @@ function QueuePreviewPanel({
   );
 }
 
-// ── Main page ──────────────────────────────────────────────────────
+// ── Main inner page (rendered after guard clears) ──────────────────
 
-export default function DoctorPage() {
+function DoctorPageInner({ user }: { user: MeResponse }) {
   const params = useParams();
-  const doctorId = Array.isArray(params.doctorId)
+  const router = useRouter();
+
+  // Resolve the doctorId from the URL segment
+  const urlDoctorId = Array.isArray(params.doctorId)
     ? params.doctorId[0]
     : params.doctorId ?? "";
+
+  // The doctor's own ID from the session
+  const sessionDoctorId = user.doctor_id ?? "";
+
+  // ── Mismatch redirect: if the URL references someone else's ID, ──
+  //    silently redirect to the logged-in doctor's own URL.
+  //    useEffect is the right place — it runs after hydration.
+  useEffect(() => {
+    if (!sessionDoctorId) {
+      // doctor_id missing from session — shouldn't happen, but redirect safely
+      router.replace("/login");
+      return;
+    }
+    if (urlDoctorId && urlDoctorId !== sessionDoctorId) {
+      router.replace(`/doctor/${sessionDoctorId}`);
+    }
+  }, [urlDoctorId, sessionDoctorId, router]);
+
+  // Use the session's doctor_id as the authoritative ID for all API calls.
+  // If there's a mismatch the redirect above fires and this component
+  // will unmount before any API call completes.
+  const doctorId = sessionDoctorId || urlDoctorId;
 
   const [loadState, setLoadState] = useState<LoadState>({ phase: "loading" });
   const [data, setData] = useState<PollData | null>(null);
@@ -398,7 +443,7 @@ export default function DoctorPage() {
   // ── Initial load: resolve doctor name + first poll ──────────────
   useEffect(() => {
     if (!doctorId) {
-      setLoadState({ phase: "error", message: "No doctor ID provided." });
+      setLoadState({ phase: "error", message: "No doctor ID in session." });
       return;
     }
 
@@ -417,7 +462,7 @@ export default function DoctorPage() {
         setData({
           summary,
           liveQueue,
-          doctorName: doctor?.name ?? "Doctor",
+          doctorName: doctor?.name ?? user.display_name,
         });
         setLoadState({ phase: "ready" });
       } catch {
@@ -434,7 +479,7 @@ export default function DoctorPage() {
     return () => {
       cancelled = true;
     };
-  }, [doctorId]);
+  }, [doctorId, user.display_name]);
 
   // ── Background polling interval ─────────────────────────────────
   useEffect(() => {
@@ -482,10 +527,13 @@ export default function DoctorPage() {
   // ── Render: loading ─────────────────────────────────────────────
   if (loadState.phase === "loading") {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
-        <div className="text-center">
-          <div className="w-10 h-10 rounded-full border-4 border-slate-200 border-t-indigo-600 animate-spin mx-auto mb-4" />
-          <p className="text-slate-500 text-sm">Loading queue…</p>
+      <div className="min-h-screen bg-slate-50">
+        <StaffNav user={user} />
+        <div className="flex items-center justify-center min-h-[calc(100vh-3.5rem)]">
+          <div className="text-center">
+            <div className="w-10 h-10 rounded-full border-4 border-slate-200 border-t-indigo-600 animate-spin mx-auto mb-4" />
+            <p className="text-slate-500 text-sm">Loading queue…</p>
+          </div>
         </div>
       </div>
     );
@@ -494,17 +542,20 @@ export default function DoctorPage() {
   // ── Render: error ───────────────────────────────────────────────
   if (loadState.phase === "error") {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 px-6">
-        <div className="text-center max-w-sm">
-          <p className="text-lg font-semibold text-slate-700 mb-2">
-            {loadState.message}
-          </p>
-          <button
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium"
-          >
-            Retry
-          </button>
+      <div className="min-h-screen bg-slate-50">
+        <StaffNav user={user} />
+        <div className="flex items-center justify-center min-h-[calc(100vh-3.5rem)] px-6">
+          <div className="text-center max-w-sm">
+            <p className="text-lg font-semibold text-slate-700 mb-2">
+              {loadState.message}
+            </p>
+            <button
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium"
+            >
+              Retry
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -513,7 +564,7 @@ export default function DoctorPage() {
   // ── Render: ready ───────────────────────────────────────────────
   if (!data) return null;
 
-  const { summary, liveQueue, doctorName } = data;
+  const { summary, liveQueue } = data;
 
   // Panel 2 + Panel 3 both derive from the same liveQueue response.
   // Sort by queue_position (backend guarantees this but be defensive).
@@ -528,18 +579,8 @@ export default function DoctorPage() {
 
   return (
     <div className="min-h-screen bg-slate-50">
-      {/* Header */}
-      <header className="bg-white border-b border-slate-200 px-6 py-4">
-        <div className="max-w-2xl mx-auto flex items-center justify-between">
-          <div>
-            <h1 className="text-lg font-semibold text-slate-900">
-              {doctorName}
-            </h1>
-            <p className="text-xs text-slate-400 mt-0.5">Doctor&apos;s Queue</p>
-          </div>
-          <p className="text-xs text-slate-400">Smart OPD</p>
-        </div>
-      </header>
+      {/* Shared staff nav — shows doctor's own identity, no selector */}
+      <StaffNav user={user} />
 
       <main className="max-w-2xl mx-auto px-4 py-6 space-y-4">
         {/* Poll error banner */}
@@ -598,5 +639,15 @@ export default function DoctorPage() {
         </p>
       </main>
     </div>
+  );
+}
+
+// ── Default export: guarded ──────────────────────────────────────────
+
+export default function DoctorPage() {
+  return (
+    <StaffGuard requiredRole="doctor">
+      {(user) => <DoctorPageInner user={user} />}
+    </StaffGuard>
   );
 }

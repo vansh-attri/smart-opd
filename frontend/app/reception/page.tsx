@@ -3,77 +3,71 @@
 /**
  * /reception
  *
- * Reception dashboard: doctor selector, doctor status control,
- * live queue table with priority toggle and no-show actions.
+ * Reception dashboard: doctor selector (in StaffNav), doctor status control
+ * (in StaffNav), live queue table with priority toggle and no-show actions.
  *
- * Selected doctor is persisted in the URL as ?doctor=<id> so refreshing
- * or sharing the link keeps the same doctor selected.
+ * Step 7 changes:
+ *   - Wrapped in StaffGuard (auth + role enforcement — redirects to /login
+ *     if unauthenticated, redirects to the user's own home if wrong role).
+ *   - Inline header removed — replaced by <StaffNav />.
+ *   - Doctor selector state lifted to page level and passed as props to
+ *     StaffNav so the selector lives in the nav shell, not the page body.
+ *   - Everything else (queue table, priority toggle, no-show, summary strip)
+ *     is UNCHANGED from Step 4b/6.
+ *
+ * Doctor selector URL sync:
+ *   ?doctor=<id> is still written to the URL so refreshing the page or
+ *   sharing the link keeps the same doctor selected. This behaviour is
+ *   unchanged from before; we just no longer *require* it on arrival.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   DoctorResponse,
   getDoctors,
+  MeResponse,
   updateDoctorStatus,
 } from "@/lib/api";
 import ReceptionQueueTable from "@/components/ReceptionQueueTable";
-import { Suspense } from "react";
+import StaffGuard from "@/components/StaffGuard";
+import StaffNav from "@/components/StaffNav";
 
-const DOCTOR_STATUSES: DoctorResponse["status"][] = [
-  "available",
-  "in_consultation",
-  "on_break",
-  "off_duty",
-];
+// ── Inner page (requires auth, rendered by StaffGuard) ───────────────
 
-const STATUS_LABELS: Record<DoctorResponse["status"], string> = {
-  available: "Available",
-  in_consultation: "In consultation",
-  on_break: "On break",
-  off_duty: "Off duty",
-};
-
-const STATUS_COLORS: Record<DoctorResponse["status"], string> = {
-  available: "bg-green-100 text-green-800",
-  in_consultation: "bg-blue-100 text-blue-800",
-  on_break: "bg-amber-100 text-amber-800",
-  off_duty: "bg-slate-100 text-slate-500",
-};
-
-function ReceptionPageInner() {
+function ReceptionPageInner({ user }: { user: MeResponse }) {
   const router = useRouter();
   const searchParams = useSearchParams();
 
   const [doctors, setDoctors] = useState<DoctorResponse[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedDoctor, setSelectedDoctor] = useState<DoctorResponse | null>(
+    null
+  );
   const [doctorStatusUpdating, setDoctorStatusUpdating] = useState(false);
   const [doctorStatusError, setDoctorStatusError] = useState<string | null>(
     null
   );
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // The selected doctor object (may have locally-updated status)
-  const [selectedDoctor, setSelectedDoctor] = useState<DoctorResponse | null>(
-    null
-  );
-
   // Load doctors on mount
   useEffect(() => {
     getDoctors()
       .then((docs) => {
         setDoctors(docs);
-        // Pick from URL param, then first doctor, then nothing
+        // Prefer ?doctor= URL param, then nothing (don't auto-select first doctor
+        // so that the "select a doctor" empty state is shown on a fresh load).
         const paramId = searchParams.get("doctor");
-        const initial =
-          docs.find((d) => d.id === paramId) ?? docs[0] ?? null;
-        if (initial) {
-          setSelectedId(initial.id);
-          setSelectedDoctor(initial);
+        const fromParam = docs.find((d) => d.id === paramId) ?? null;
+        if (fromParam) {
+          setSelectedId(fromParam.id);
+          setSelectedDoctor(fromParam);
         }
       })
-      .catch(() => setLoadError("Failed to load doctors. Is the backend running?"));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+      .catch(() =>
+        setLoadError("Failed to load doctors. Is the backend running?")
+      );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Keep URL in sync with selection — only update if the param actually changed
@@ -81,7 +75,7 @@ function ReceptionPageInner() {
   useEffect(() => {
     if (!selectedId) return;
     const current = searchParams.get("doctor");
-    if (current === selectedId) return; // already correct, don't replace
+    if (current === selectedId) return;
     const params = new URLSearchParams(searchParams.toString());
     params.set("doctor", selectedId);
     router.replace(`/reception?${params.toString()}`, { scroll: false });
@@ -103,15 +97,12 @@ function ReceptionPageInner() {
     [doctors]
   );
 
-  async function handleStatusChange(
-    newStatus: DoctorResponse["status"]
-  ) {
+  async function handleStatusChange(newStatus: DoctorResponse["status"]) {
     if (!selectedId || !selectedDoctor) return;
     setDoctorStatusUpdating(true);
     setDoctorStatusError(null);
     try {
       const updated = await updateDoctorStatus(selectedId, newStatus);
-      // Update both the local selected doctor and the doctor list
       setSelectedDoctor(updated);
       setDoctors((prev) =>
         prev.map((d) => (d.id === updated.id ? updated : d))
@@ -124,118 +115,75 @@ function ReceptionPageInner() {
     }
   }
 
-  // ── Render ────────────────────────────────────────────────────────
+  // ── Render: load error ───────────────────────────────────────────
 
   if (loadError) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
-        <div className="text-center">
-          <p className="text-lg font-semibold text-slate-700 mb-2">
-            {loadError}
-          </p>
-          <button
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm"
-          >
-            Retry
-          </button>
+      <div className="min-h-screen bg-slate-50">
+        <StaffNav user={user} />
+        <div className="flex items-center justify-center min-h-[calc(100vh-3.5rem)]">
+          <div className="text-center">
+            <p className="text-lg font-semibold text-slate-700 mb-2">
+              {loadError}
+            </p>
+            <button
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm"
+            >
+              Retry
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
+  // ── Render: main ─────────────────────────────────────────────────
+
   return (
     <div className="min-h-screen bg-slate-50">
-      {/* Header */}
-      <header className="bg-white border-b border-slate-200 px-6 py-4">
-        <div className="max-w-6xl mx-auto flex items-center justify-between">
-          <h1 className="text-xl font-semibold text-slate-900">
-            Reception Dashboard
-          </h1>
-          <p className="text-sm text-slate-400">Smart OPD</p>
-        </div>
-      </header>
+      {/* Shared staff nav — carries doctor selector and status control */}
+      <StaffNav
+        user={user}
+        doctors={doctors}
+        selectedDoctorId={selectedId}
+        selectedDoctor={selectedDoctor}
+        onDoctorSelect={handleDoctorSelect}
+        onStatusChange={handleStatusChange}
+        doctorStatusUpdating={doctorStatusUpdating}
+        doctorStatusError={doctorStatusError}
+      />
 
       <main className="max-w-6xl mx-auto px-6 py-6">
-        {/* Doctor selector */}
-        <div className="bg-white rounded-xl border border-slate-200 p-5 mb-6">
-          <div className="flex flex-wrap items-start gap-4">
-            {/* Doctor buttons */}
-            <div className="flex-1">
-              <p className="text-xs text-slate-400 uppercase tracking-wide mb-2">
-                Select doctor
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {doctors.map((doc) => (
-                  <button
-                    key={doc.id}
-                    onClick={() => handleDoctorSelect(doc.id)}
-                    className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-                      selectedId === doc.id
-                        ? "bg-slate-900 text-white"
-                        : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                    }`}
-                  >
-                    {doc.name}
-                    <span className="ml-2 text-xs opacity-60">
-                      {doc.department}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
+        {/* Page title */}
+        <h1 className="text-xl font-semibold text-slate-900 mb-6">
+          Reception Dashboard
+        </h1>
 
-            {/* Doctor status control */}
-            {selectedDoctor && (
-              <div className="shrink-0">
-                <p className="text-xs text-slate-400 uppercase tracking-wide mb-2">
-                  Doctor status
-                </p>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`px-2 py-1 rounded-full text-xs font-medium ${
-                      STATUS_COLORS[selectedDoctor.status]
-                    }`}
-                  >
-                    {STATUS_LABELS[selectedDoctor.status]}
-                  </span>
-                  <select
-                    value={selectedDoctor.status}
-                    onChange={(e) =>
-                      handleStatusChange(
-                        e.target.value as DoctorResponse["status"]
-                      )
-                    }
-                    disabled={doctorStatusUpdating}
-                    aria-label="Change doctor status"
-                    className="text-sm border border-slate-200 rounded-lg px-3 py-1.5 bg-white text-slate-700 disabled:opacity-50"
-                  >
-                    {DOCTOR_STATUSES.map((s) => (
-                      <option key={s} value={s}>
-                        {STATUS_LABELS[s]}
-                      </option>
-                    ))}
-                  </select>
-                  {doctorStatusUpdating && (
-                    <span className="text-xs text-slate-400">Saving…</span>
-                  )}
-                  {doctorStatusError && (
-                    <span className="text-xs text-red-500">
-                      {doctorStatusError}
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Queue table */}
+        {/* Queue table — unchanged from Step 4b */}
         {selectedId ? (
           <ReceptionQueueTable key={selectedId} doctorId={selectedId} />
         ) : (
-          <div className="text-center py-16 text-slate-400">
-            <p>Select a doctor above to view their queue.</p>
+          <div className="text-center py-20 text-slate-400">
+            <svg
+              className="w-12 h-12 mx-auto mb-4 text-slate-300"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={1.5}
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"
+              />
+            </svg>
+            <p className="text-base font-medium text-slate-500">
+              No doctor selected
+            </p>
+            <p className="text-sm mt-1">
+              Use the nav bar above to select a doctor and view their queue.
+            </p>
           </div>
         )}
       </main>
@@ -243,11 +191,22 @@ function ReceptionPageInner() {
   );
 }
 
-// useSearchParams requires Suspense boundary in Next.js App Router
-export default function ReceptionPage() {
+// ── Suspense wrapper (required for useSearchParams in App Router) ─────
+
+function ReceptionPageWithSuspense({ user }: { user: MeResponse }) {
   return (
     <Suspense>
-      <ReceptionPageInner />
+      <ReceptionPageInner user={user} />
     </Suspense>
+  );
+}
+
+// ── Default export: guarded ──────────────────────────────────────────
+
+export default function ReceptionPage() {
+  return (
+    <StaffGuard requiredRole="reception">
+      {(user) => <ReceptionPageWithSuspense user={user} />}
+    </StaffGuard>
   );
 }
